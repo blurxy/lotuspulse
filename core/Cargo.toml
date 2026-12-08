@@ -1,0 +1,19 @@
+[package]
+name = "lotuspulse-core"
+authors.workspace = true
+license-file.workspace = true
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tempfile = "3"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+ureq = { version = "3", default-features = false, features = ["json"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader",
+    "Win32_System_Performance", "Win32_System_Power", "Win32_System_SystemInformation",
+    "Win32_System_Threading", "Win32_System_Registry", "Win32_System_SystemServices"
+] }

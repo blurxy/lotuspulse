@@ -1,0 +1,20 @@
+[workspace]
+members = ["core", "lotuspulse", "lotuspulse-mcp"]
+resolver = "3"
+
+[workspace.package]
+authors = ["blurxy"]
+license-file = "LICENSE.md"
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+lotuspulse-core = { path = "core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+windows-sys = "0.61"
+
+[profile.release]
+lto = "thin"
+strip = true
