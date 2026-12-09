@@ -18,6 +18,7 @@ const MINUTE_BYTES: u64 = 2 * 1024 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum Cause {
     GpuHeat,
+    CpuHeat,
     CommitPressure,
     VramPressure,
     LowRam,
@@ -27,6 +28,7 @@ impl Cause {
     pub fn label(self) -> &'static str {
         match self {
             Self::GpuHeat => "GPU heat",
+            Self::CpuHeat => "CPU heat",
             Self::CommitPressure => "Memory commit pressure",
             Self::VramPressure => "VRAM pressure",
             Self::LowRam => "Low available RAM",
@@ -34,7 +36,7 @@ impl Cause {
     }
 }
 
-fn metrics(reading: &Reading, config: &Config) -> [(Cause, Option<f64>, f64, f64); 4] {
+fn metrics(reading: &Reading, config: &Config) -> [(Cause, Option<f64>, f64, f64); 5] {
     let limits = config.limits;
     let gpu = reading.gpu.as_ref();
     let vram = gpu
@@ -42,6 +44,7 @@ fn metrics(reading: &Reading, config: &Config) -> [(Cause, Option<f64>, f64, f64
         .filter(|(_, total)| *total > 0.0)
         .map(|(used, total)| used / total * 100.0);
     [
+        (Cause::CpuHeat, reading.cpu_temp_c, config.cpu_heat_c, 4.0),
         (
             Cause::GpuHeat,
             gpu.and_then(|gpu| gpu.temp_c),
@@ -125,6 +128,12 @@ impl Recorder {
         let event_file = self.directory.join("heatlog.jsonl");
         for (cause, value, limit, margin) in metrics(reading, config) {
             let Some(value) = value else {
+                if cause == Cause::CpuHeat
+                    && let Some(mut event) = self.active.remove(&cause)
+                {
+                    event.active = false;
+                    append(&event_file, &event, EVENT_BYTES)?;
+                }
                 continue;
             };
             if let Some(event) = self.active.get_mut(&cause) {

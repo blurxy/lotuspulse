@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     ffi::{CStr, c_void},
     mem::{size_of, zeroed},
+    path::Path,
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
@@ -33,6 +34,10 @@ pub struct Reading {
     pub cpu_pct: Option<f64>,
     pub cpu_mhz: Option<f64>,
     pub cpu_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_helper_online: Option<bool>,
     pub cpu_stress: Option<String>,
     pub power_plan: Option<String>,
     pub commit_pct: Option<f64>,
@@ -50,6 +55,15 @@ pub struct Reading {
 
 pub trait CpuTemperatureProvider {
     fn temperature_c(&mut self) -> Option<f64>;
+
+    fn sample(&mut self) -> (Option<f64>, Option<String>) {
+        (self.temperature_c(), None)
+    }
+
+    fn sample_with_helper_status(&mut self) -> (Option<f64>, Option<String>, Option<bool>) {
+        let (temperature, error) = self.sample();
+        (temperature, error, None)
+    }
 }
 
 pub struct UnavailableCpuTemperature;
@@ -148,8 +162,8 @@ pub struct NativeSensors {
 }
 
 impl NativeSensors {
-    pub fn new() -> Result<Self> {
-        Self::with_cpu_temperature(Box::<crate::ryzen::RyzenTemperature>::default())
+    pub fn new(data: &Path) -> Result<Self> {
+        Self::with_cpu_temperature(Box::new(crate::cpu_temp::FileTemperature::new(data)))
     }
 
     pub fn with_cpu_temperature(provider: Box<dyn CpuTemperatureProvider>) -> Result<Self> {
@@ -211,11 +225,15 @@ impl NativeSensors {
         let gpu = self.gpu.as_ref().map(Nvml::read).transpose()?;
         let mut unavailable = self.main.missing.clone();
         unavailable.extend(self.gpu_error.iter().cloned());
+        let (cpu_temp_c, cpu_temp_error, cpu_temp_helper_online) =
+            self.cpu_temperature.sample_with_helper_status();
         Ok(Reading {
             sampled_at: now(),
             cpu_pct,
             cpu_mhz,
-            cpu_temp_c: self.cpu_temperature.temperature_c(),
+            cpu_temp_c,
+            cpu_temp_error,
+            cpu_temp_helper_online,
             cpu_stress,
             power_plan: power_plan(),
             commit_pct,

@@ -11,7 +11,6 @@ const PROBE: &str = "LC_ALL=C awk '$1 == \"MemAvailable:\" {mem=$2} FNR == 1 && 
 const DEADLINE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Target {
     pub name: String,
     #[serde(rename = "sshHost")]

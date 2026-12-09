@@ -1,42 +1,61 @@
 #![windows_subsystem = "windows"]
 
+mod alerts;
+mod connect;
 mod dashboard;
+mod details;
+mod launch;
+mod palette;
+mod panel_input;
+mod panels;
 mod preferences;
+mod skins;
+mod tray;
 
-use dashboard::{Palette, Renderer};
+use alerts::Alerts;
+use dashboard::Renderer;
+use launch::{Action, Handoff};
+use lotuspulse_core::instance::{Instance, window_class};
 use lotuspulse_core::monitor::{Monitor, Snapshot};
 use lotuspulse_core::{
-    Config, Theme,
-    history::{self, Cause, Event},
+    Config, SkinId, Theme,
+    history::{self, Event},
 };
-use lotuspulse_core::{Result, data_directory, wide};
-use std::path::PathBuf;
+use lotuspulse_core::{Result, notifications::Preferences, wide};
+use palette::Palette;
+use panel_input::*;
+use panels::{Action as RowAction, Connect, Job, List};
 use std::{
     cell::RefCell,
-    fmt::Write,
     mem::size_of,
     ptr::{null, null_mut},
 };
+use std::{path::PathBuf, sync::mpsc};
+use tray::{Icons, StableState, Taskbar, TrayState, health};
 use windows_sys::Win32::Graphics::{
-    Dwm::DwmSetWindowAttribute,
+    Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DwmSetWindowAttribute,
+    },
     Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
-    Graphics::Gdi::{
-        CreateFontW, DC_BRUSH, DeleteObject, GetStockObject, HDC, HFONT, SetBkColor,
-        SetDCBrushColor, SetTextColor, UpdateWindow,
-    },
+    Graphics::Gdi::HDC,
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Controls::{EM_GETFIRSTVISIBLELINE, EM_LINESCROLL, EM_SETMARGINS},
+        Controls::WM_MOUSELEAVE,
         HiDpi::{
-            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
             SetProcessDpiAwarenessContext,
+        },
+        Input::KeyboardAndMouse::{
+            GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_SHIFT,
         },
         Shell::{
             NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-            NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+            NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+            SetCurrentProcessExplicitAppUserModelID, Shell_NotifyIconW,
         },
         WindowsAndMessaging::*,
     },
@@ -44,8 +63,38 @@ use windows_sys::Win32::{
 
 const SAMPLE: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
+const CONNECTION: u32 = WM_APP + 3;
+const ACTION_RESULT: u32 = WM_APP + 4;
+const CONNECT_MENU: u32 = 174;
+const APPEARANCE_MENU: u32 = 175;
+const SLOT_NOTICES: u32 = 176;
 const OPEN: u32 = 1;
 const EXIT: u32 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Overview,
+    Details,
+    Connect,
+    Appearance,
+}
+
+impl Panel {
+    const NAVIGATION: [(Self, &'static str); 4] = [
+        (Self::Overview, "Overview"),
+        (Self::Details, "Details"),
+        (Self::Connect, "Connect"),
+        (Self::Appearance, "Settings…"),
+    ];
+
+    fn monitor(self) -> Option<bool> {
+        match self {
+            Self::Overview => Some(false),
+            Self::Details => Some(true),
+            _ => None,
+        }
+    }
+}
 
 struct Ui {
     monitor: Monitor,
@@ -53,55 +102,27 @@ struct Ui {
     palette: Palette,
     data: PathBuf,
     config: Config,
-    details: bool,
-    detail_text: DetailText,
+    panel: Panel,
+    dark: bool,
+    taskbar: Taskbar,
+    icons: Icons,
+    shelf: StableState,
+    tip: String,
+    connect: Connect,
+    list: List,
+    action_reply: Option<mpsc::Receiver<Result<()>>>,
+    quit_when_ready: bool,
     replay: Option<Event>,
-    readout: HWND,
-    font: HFONT,
     snapshot: Snapshot,
     icon: HICON,
-    status: Option<TrayState>,
     restore_message: u32,
-    last_disk_alert: Option<u64>,
-    first_sample: bool,
+    handoff_message: u32,
+    notifications: Preferences,
+    alerts: Alerts,
 }
 
 thread_local! {
     static STATE: RefCell<Option<Ui>> = const { RefCell::new(None) };
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum TrayState {
-    Ready,
-    Busy,
-    Hot,
-    Pressure,
-    Warning,
-    Unknown,
-}
-
-impl TrayState {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Busy => "Busy",
-            Self::Hot => "GPU heat",
-            Self::Ready => "Headroom available",
-            Self::Pressure => "Resource pressure",
-            Self::Warning => "Low disk space",
-            Self::Unknown => "Readings unavailable",
-        }
-    }
-
-    fn rgb(self) -> (u8, u8, u8) {
-        match self {
-            Self::Busy => (62, 119, 184),
-            Self::Hot => (188, 62, 52),
-            Self::Ready => (38, 160, 137),
-            Self::Pressure => (199, 101, 32),
-            Self::Warning => (178, 62, 60),
-            Self::Unknown => (92, 110, 129),
-        }
-    }
 }
 
 fn main() {
@@ -112,11 +133,35 @@ fn main() {
 }
 
 unsafe fn run() -> Result<()> {
-    let data = data_directory()?;
+    let (action, data) = launch::options()?;
+    let class = window_class(&data);
+    let handoff_message = launch::message();
+    if handoff_message == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if action == Action::Quit {
+        return if Instance::running(&data)? {
+            launch::send(&class, handoff_message, Handoff::Quit)
+        } else {
+            launch::quit_legacy(&data)
+        };
+    }
+    let Some(_instance) = Instance::start(&data)? else {
+        let command = if action == Action::Show {
+            Handoff::Show
+        } else {
+            Handoff::AlreadyRunning
+        };
+        return launch::send(&class, handoff_message, command);
+    };
     unsafe {
+        let app_id = SetCurrentProcessExplicitAppUserModelID(wide(launch::APP_ID).as_ptr());
+        if app_id < 0 {
+            return Err(format!("Could not set LotusPulse's app ID (HRESULT {app_id:#x})").into());
+        }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
-        let class = wide("LotusPulse.Panel");
+        let class = wide(&class);
         let registered = RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
@@ -127,6 +172,19 @@ unsafe fn run() -> Result<()> {
         if registered == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        let system_dpi = GetDpiForSystem().max(96) as i32;
+        let mut work = windows_sys::Win32::Foundation::RECT::default();
+        let height = if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            (&mut work as *mut windows_sys::Win32::Foundation::RECT).cast(),
+            0,
+        ) != 0
+        {
+            (666 * system_dpi / 96).min(work.bottom - work.top)
+        } else {
+            666 * system_dpi / 96
+        };
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class.as_ptr(),
@@ -134,8 +192,8 @@ unsafe fn run() -> Result<()> {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            570,
-            666,
+            570 * system_dpi / 96,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -144,83 +202,73 @@ unsafe fn run() -> Result<()> {
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error().into());
         }
-        let readout = CreateWindowExW(
-            0,
-            wide("EDIT").as_ptr(),
-            null(),
-            WS_CHILD
-                | WS_VSCROLL
-                | WS_TABSTOP
-                | ES_MULTILINE as u32
-                | ES_READONLY as u32
-                | ES_AUTOVSCROLL as u32,
-            1,
-            1,
-            1,
-            1,
-            hwnd,
-            null_mut(),
-            instance,
-            null(),
-        );
-        if readout.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        let font = CreateFontW(
-            -15 * dpi / 96,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            wide("Segoe UI").as_ptr(),
-        );
-        SendMessageW(readout, WM_SETFONT, font as usize, 0);
-        let margin = (16 * dpi / 96) as isize;
-        SendMessageW(readout, EM_SETMARGINS, 3, margin | margin << 16);
 
         let window = hwnd as usize;
         let config = Config::read(&data)?;
-        let dark = preferences::dark(config.theme);
-        title_theme(hwnd, dark);
+        let first_run = data.join("connect-apps-seen");
+        let onboarding = connect::binary().is_ok_and(|path| path.is_file()) && !first_run.exists();
+        let notifications = Preferences::read(&data).unwrap_or_default();
+        let skin = skins::get(config.skin());
+        let dark = preferences::dark(config.mode());
+        let palette = Palette::high_contrast().unwrap_or(skin.palette[usize::from(dark)]);
+        title_theme(hwnd, dark, &palette);
         let monitor = Monitor::start(data.clone(), move || {
             PostMessageW(window as HWND, SAMPLE, 0, 0);
         })?;
         let restore_message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
-        let icon = indicator(TrayState::Unknown);
+        let taskbar = Taskbar::current();
+        let mut icons = Icons::default();
+        let icon = icons.get(
+            skin,
+            TrayState::Unknown,
+            taskbar.size,
+            taskbar.colors(
+                skin,
+                TrayState::Unknown,
+                palette.contrast.then_some(palette),
+            ),
+        );
         STATE.with(|state| {
             *state.borrow_mut() = Some(Ui {
                 monitor,
                 data,
                 config,
-                palette: Palette::new(dark),
-                renderer: Renderer::new(dpi),
-                details: false,
-                detail_text: DetailText::default(),
+                palette,
+                renderer: Renderer::new(dpi, skin),
+                panel: Panel::Overview,
+                dark,
+                taskbar,
+                icons,
+                shelf: StableState::default(),
+                tip: TrayState::Unknown.label().into(),
+                connect: Connect::new(),
+                list: List::default(),
+                action_reply: None,
+                quit_when_ready: false,
                 replay: None,
                 snapshot: Snapshot::default(),
-                readout,
-                font,
                 icon,
-                status: None,
                 restore_message,
-                last_disk_alert: None,
-                first_sample: true,
+                handoff_message,
+                notifications,
+                alerts: Alerts::default(),
             })
         });
-        if !tray_icon(hwnd, icon, "Starting", NIM_ADD) {
+        if !tray_icon(hwnd, icon, TrayState::Unknown.label(), NIM_ADD) {
             DestroyWindow(hwnd);
             return Err("Windows notification area did not accept the tray icon".into());
         }
-        layout(hwnd, readout);
+        if onboarding {
+            show_connect(hwnd, None);
+            open_panel(hwnd);
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(first_run);
+        } else if action == Action::Show {
+            open_panel(hwnd);
+        }
 
         let mut msg = MSG::default();
         loop {
@@ -241,8 +289,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
     unsafe {
         match message {
             SAMPLE => refresh(hwnd),
+            CONNECTION => connection_ready(hwnd),
+            ACTION_RESULT => action_ready(hwnd),
             TRAY if l as u32 == WM_LBUTTONUP => open_panel(hwnd),
             TRAY if l as u32 == WM_RBUTTONUP => popup(hwnd),
+            TRAY if l as u32 == NIN_BALLOONUSERCLICK => {
+                page(hwnd, true);
+                open_panel(hwnd);
+            }
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -251,11 +305,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 EndPaint(hwnd, &ps);
             }
             WM_PRINTCLIENT => paint(hwnd, w as HDC),
-            WM_SETTINGCHANGE | WM_THEMECHANGED => apply_theme(hwnd),
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_DISPLAYCHANGE => {
+                apply_theme(hwnd)
+            }
             WM_SHOWWINDOW => {
                 STATE.with(|s| {
-                    if let Some(ui) = s.borrow().as_ref() {
-                        ui.monitor.panel(w != 0);
+                    if let Some(ui) = s.borrow_mut().as_mut() {
+                        ui.monitor
+                            .panel(if w != 0 { ui.panel.monitor() } else { None });
+                        if w == 0 {
+                            ui.renderer.release_buffer();
+                        }
                     }
                 });
                 return DefWindowProcW(hwnd, message, w, l);
@@ -286,53 +346,66 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                apply_theme(hwnd);
             }
-            WM_LBUTTONUP => {
-                let mut r = std::mem::zeroed();
-                GetClientRect(hwnd, &mut r);
-                let x = l as u16 as i16 as i32;
-                let y = (l >> 16) as i16 as i32;
-                if y >= r.bottom - 46 * GetDpiForWindow(hwnd) as i32 / 96 {
-                    match x * 3 / r.right.max(1) {
-                        0 => page(hwnd, false),
-                        1 => page(hwnd, true),
-                        _ => settings(hwnd),
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL => {
+                if !list_mouse(hwnd, message, w, l) && message == WM_LBUTTONUP {
+                    let (width, height) = client_size(hwnd);
+                    let (x, y) = mouse_point(hwnd, l);
+                    if y >= height - 46 && (0..width).contains(&x) {
+                        let column = x as usize * Panel::NAVIGATION.len() / width as usize;
+                        match Panel::NAVIGATION[column].0 {
+                            Panel::Overview => page(hwnd, false),
+                            Panel::Details => page(hwnd, true),
+                            Panel::Connect => show_connect(hwnd, None),
+                            Panel::Appearance => settings(hwnd),
+                        }
                     }
                 }
             }
-            WM_KEYDOWN if w == 0x31 || w == 0x32 || w == 0x53 => match w {
-                0x31 => page(hwnd, false),
-                0x32 => page(hwnd, true),
-                _ => settings(hwnd),
-            },
-            WM_COMMAND if (100..=160).contains(&(w as u32)) => configure(hwnd, w as u32),
+            WM_KEYDOWN => {
+                if !list_key(hwnd, w) {
+                    match w {
+                        0x31 => page(hwnd, false),
+                        0x32 => page(hwnd, true),
+                        0x33 => show_connect(hwnd, None),
+                        0x53 => settings(hwnd),
+                        _ => return DefWindowProcW(hwnd, message, w, l),
+                    }
+                }
+            }
+            WM_KEYUP if w == 0x20 || w == 0x0d => {
+                list_key_up(hwnd);
+            }
+            WM_KILLFOCUS => {
+                STATE.with(|s| {
+                    if let Some(ui) = s.borrow_mut().as_mut() {
+                        ui.list.pressed = None;
+                    }
+                });
+                InvalidateRect(hwnd, null(), 0);
+            }
+            WM_COMMAND if (100..=SLOT_NOTICES).contains(&(w as u32)) => configure(hwnd, w as u32),
             WM_SIZE => {
                 if IsWindowVisible(hwnd) != 0 {
                     STATE.with(|s| {
-                        if let Some(ui) = s.borrow().as_ref() {
-                            ui.monitor.panel(w as u32 != SIZE_MINIMIZED);
+                        if let Some(ui) = s.borrow_mut().as_mut() {
+                            if w as u32 == SIZE_MINIMIZED {
+                                ui.renderer.release_buffer();
+                            }
+                            ui.monitor.panel(if w as u32 == SIZE_MINIMIZED {
+                                None
+                            } else {
+                                ui.panel.monitor()
+                            });
                         }
                     });
                 }
-                let readout = STATE.with(|state| state.borrow().as_ref().map(|ui| ui.readout));
-                if let Some(readout) = readout {
-                    layout(hwnd, readout);
-                }
-            }
-            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
-                let dc = w as HDC;
-                let (fg, bg) = STATE.with(|s| {
-                    s.borrow()
-                        .as_ref()
-                        .map_or((0, 0xffffff), |ui| (ui.palette.fg, ui.palette.card))
-                });
-                SetTextColor(dc, fg);
-                SetBkColor(dc, bg);
-                SetDCBrushColor(dc, bg);
-                return GetStockObject(DC_BRUSH) as LRESULT;
+                clamp_scroll(hwnd);
+                InvalidateRect(hwnd, null(), 0);
             }
             WM_COMMAND if (w & 0xffff) as u32 == EXIT => {
-                DestroyWindow(hwnd);
+                quit(hwnd);
             }
             WM_CLOSE => {
                 ShowWindow(hwnd, SW_HIDE);
@@ -344,49 +417,39 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 STATE.with(|state| {
                     if let Some(mut ui) = state.borrow_mut().take() {
                         let _ = ui.monitor.stop();
-                        if !ui.icon.is_null() {
-                            DestroyIcon(ui.icon);
-                        }
-                        if !ui.font.is_null() {
-                            DeleteObject(ui.font);
-                        }
                     }
                 });
                 PostQuitMessage(0);
             }
             _ => {
-                let restore = STATE.with(|state| {
-                    state.borrow().as_ref().and_then(|ui| {
-                        (ui.restore_message == message && message != 0)
-                            .then_some((ui.icon, ui.status.unwrap_or(TrayState::Unknown).label()))
-                    })
+                let handoff = STATE.with(|state| {
+                    state
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|ui| ui.handoff_message == message)
                 });
-                if let Some((icon, label)) = restore {
-                    tray_icon(hwnd, icon, label, NIM_ADD);
+                if handoff {
+                    match Handoff::parse(w, l) {
+                        Some(Handoff::AlreadyRunning | Handoff::Show) => open_panel(hwnd),
+                        Some(Handoff::Quit) => quit(hwnd),
+                        None => {}
+                    }
+                    return 0;
                 }
+                STATE.with(|state| {
+                    if let Some(ui) = state.borrow_mut().as_mut()
+                        && ui.restore_message == message
+                        && message != 0
+                    {
+                        ui.taskbar = Taskbar::current();
+                        update_tray(hwnd, ui, NIM_ADD);
+                    }
+                });
                 return DefWindowProcW(hwnd, message, w, l);
             }
         }
     }
     0
-}
-
-unsafe fn layout(hwnd: HWND, readout: HWND) {
-    unsafe {
-        let mut rect = std::mem::zeroed();
-        if GetClientRect(hwnd, &mut rect) != 0 {
-            let d = GetDpiForWindow(hwnd).max(96) as i32;
-            MoveWindow(
-                readout,
-                16 * d / 96,
-                50 * d / 96,
-                rect.right - 32 * d / 96,
-                (rect.bottom - 104 * d / 96).max(1),
-                1,
-            );
-            InvalidateRect(hwnd, null(), 0);
-        }
-    }
 }
 
 unsafe fn open_panel(hwnd: HWND) {
@@ -427,9 +490,7 @@ unsafe fn popup(hwnd: HWND) {
         DestroyMenu(menu);
         match choice {
             OPEN => open_panel(hwnd),
-            EXIT => {
-                DestroyWindow(hwnd);
-            }
+            EXIT => quit(hwnd),
             _ => {}
         }
     }
@@ -438,11 +499,13 @@ unsafe fn popup(hwnd: HWND) {
 unsafe fn refresh(hwnd: HWND) {
     unsafe {
         let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
-        let view = STATE.with(|state| {
+        STATE.with(|state| {
             let mut state = state.borrow_mut();
-            let ui = state.as_mut()?;
+            let Some(ui) = state.as_mut() else {
+                return;
+            };
             if let Some(snapshot) = ui.monitor.latest() {
-                if ui.details
+                if ui.panel == Panel::Details
                     && !ui.snapshot.active_events.is_empty()
                     && snapshot.active_events.len() < ui.snapshot.active_events.len()
                 {
@@ -450,85 +513,50 @@ unsafe fn refresh(hwnd: HWND) {
                         .ok()
                         .flatten();
                 }
-                ui.renderer.chart.record(&snapshot);
+                let sampled_at = snapshot.reading.sampled_at;
+                ui.shelf.observe(sampled_at, health(&snapshot));
                 ui.snapshot = snapshot;
-                let health = health(&ui.snapshot);
-                if ui.status != Some(health) {
-                    let icon = indicator(health);
-                    if tray_icon(hwnd, icon, health.label(), NIM_MODIFY) {
-                        if !ui.icon.is_null() {
-                            DestroyIcon(ui.icon);
-                        }
-                        ui.icon = icon;
-                        ui.status = Some(health);
-                    } else if !icon.is_null() {
-                        DestroyIcon(icon);
-                    }
-                }
-                let at = ui.snapshot.disk_alert.last_alert_at;
-                let recent =
-                    at.is_some_and(|time| ui.snapshot.reading.sampled_at.saturating_sub(time) < 10);
-                if at != ui.last_disk_alert
-                    && (!ui.first_sample || recent)
-                    && ui.snapshot.disk_alert.low
-                {
-                    notify_disk(hwnd, &ui.snapshot);
-                }
-                ui.last_disk_alert = at;
-                ui.first_sample = false;
+                update_tray(hwnd, ui, NIM_MODIFY);
+                let skin = skins::get(ui.config.skin());
+                ui.alerts.observe(
+                    &ui.data,
+                    &ui.snapshot,
+                    &ui.config,
+                    ui.notifications,
+                    |title, body| {
+                        notify(hwnd, title, &(skin.toast_body)(title, body), NIIF_WARNING);
+                    },
+                );
             }
-            (visible && ui.details).then(|| {
-                let mut contents = std::mem::take(&mut ui.detail_text);
-                contents.0.clear();
-                render(&ui.snapshot, ui.replay.as_ref(), &mut contents);
-                contents.0.push(0);
-                (ui.readout, contents)
-            })
+            if visible && ui.panel == Panel::Details {
+                ui.list.lines = details::lines(
+                    &ui.snapshot,
+                    ui.replay.as_ref(),
+                    details::heat_log(&ui.data).is_some(),
+                    details::cpu_script().is_some(),
+                );
+            }
         });
         if visible {
+            clamp_scroll(hwnd);
             InvalidateRect(hwnd, null(), 0);
-        }
-        if let Some((readout, text)) = view {
-            let line = SendMessageW(readout, EM_GETFIRSTVISIBLELINE, 0, 0);
-            SetWindowTextW(readout, text.0.as_ptr());
-            STATE.with(|state| {
-                if let Some(ui) = state.borrow_mut().as_mut() {
-                    ui.detail_text = text;
-                }
-            });
-            if line > 0 {
-                SendMessageW(readout, EM_LINESCROLL, 0, line);
-            }
-            UpdateWindow(readout);
         }
     }
 }
 
-fn health(s: &Snapshot) -> TrayState {
-    if s.notice.is_some() || s.reading.sampled_at == 0 {
-        TrayState::Unknown
-    } else if s.pressure.contains(&Cause::GpuHeat) {
-        TrayState::Hot
-    } else if s.disk_alert.low {
-        TrayState::Warning
-    } else if !s.pressure.is_empty() {
-        TrayState::Pressure
-    } else if s.reading.cpu_pct.is_none()
-        || s.reading.commit_pct.is_none()
-        || s.reading.gpu.as_ref().and_then(|g| g.used_gb).is_none()
+fn update_tray(hwnd: HWND, ui: &mut Ui, action: u32) {
+    let state = ui.shelf.state();
+    let skin = skins::get(ui.config.skin());
+    let contrast = ui.palette.contrast.then_some(ui.palette);
+    let colors = ui.taskbar.colors(skin, state, contrast);
+    let icon = ui.icons.get(skin, state, ui.taskbar.size, colors);
+    let tip = state.tip(&ui.snapshot);
+    if (action == NIM_ADD || ui.icon != icon || ui.tip != tip)
+        && !icon.is_null()
+        && unsafe { tray_icon(hwnd, icon, &tip, action) }
     {
-        TrayState::Unknown
-    } else if !s.holders.is_empty()
-        || s.reading.cpu_pct.is_some_and(|n| n >= 55.0)
-        || s.reading
-            .gpu
-            .as_ref()
-            .and_then(|g| g.utilization_pct)
-            .is_some_and(|n| n >= 55.0)
-    {
-        TrayState::Busy
-    } else {
-        TrayState::Ready
+        ui.icon = icon;
+        ui.tip = tip;
     }
 }
 
@@ -557,84 +585,14 @@ unsafe fn tray_icon(hwnd: HWND, icon: HICON, label: &str, action: u32) -> bool {
     unsafe { Shell_NotifyIconW(action, &data) != 0 }
 }
 
-unsafe fn notify_disk(hwnd: HWND, s: &Snapshot) {
+unsafe fn notify(hwnd: HWND, title: &str, body: &str, flags: u32) {
     let mut data = tray_data(hwnd);
     data.uFlags = NIF_INFO;
-    data.dwInfoFlags = NIIF_WARNING;
-    copy_wide(&mut data.szInfoTitle, "LotusPulse · Low disk space");
-    copy_wide(
-        &mut data.szInfo,
-        &format!(
-            "{} has {} GiB free.",
-            s.reading.disk_volume,
-            metric(s.reading.disk_free_gb, 1)
-        ),
-    );
+    data.dwInfoFlags = flags;
+    copy_wide(&mut data.szInfoTitle, title);
+    copy_wide(&mut data.szInfo, body);
     unsafe {
         Shell_NotifyIconW(NIM_MODIFY, &data);
-    }
-}
-
-fn icon_planes(state: TrayState) -> ([u8; 32], [u8; 16 * 16 * 4]) {
-    let mut mask = [0xff_u8; 32];
-    let mut colors = [0_u8; 16 * 16 * 4];
-    let (r, g, b) = state.rgb();
-    let pulse = [8, 8, 8, 8, 6, 3, 7, 11, 10, 8, 8, 8, 8, 8, 8, 8];
-    for (x, y) in (0..16_usize).flat_map(|y| (0..16).map(move |x| (x, y))) {
-        let (dx, dy) = (2 * x as i32 - 15, 2 * y as i32 - 15);
-        if dx * dx + dy * dy > 226 {
-            continue;
-        }
-        let row = 15 - y;
-        mask[row * 2 + x / 8] &= !(1 << (7 - x % 8));
-        let line = (3..=12).contains(&x)
-            && (pulse[x].min(pulse[x - 1])..=pulse[x].max(pulse[x - 1])).contains(&y);
-        let offset = 4 * (row * 16 + x);
-        let color = if line {
-            [248, 250, 251, 255]
-        } else {
-            [b, g, r, 255]
-        };
-        colors[offset..offset + 4].copy_from_slice(&color);
-    }
-    (mask, colors)
-}
-
-unsafe fn indicator(state: TrayState) -> HICON {
-    let (mask, colors) = icon_planes(state);
-    unsafe {
-        CreateIcon(
-            GetModuleHandleW(null()),
-            16,
-            16,
-            1,
-            32,
-            mask.as_ptr(),
-            colors.as_ptr(),
-        )
-    }
-}
-
-#[cfg(test)]
-mod icon_tests {
-    use super::*;
-    #[test]
-    fn states_have_distinct_visible_glyphs() {
-        let states = [
-            TrayState::Ready,
-            TrayState::Busy,
-            TrayState::Hot,
-            TrayState::Pressure,
-        ];
-        let colors = states.map(|state| icon_planes(state).1);
-        for (i, color) in colors.iter().enumerate() {
-            assert!(color.chunks_exact(4).any(|p| p[3] == 255));
-            assert!(!colors[..i].contains(color));
-        }
-        if let Some(path) = std::env::var_os("LOTUSPULSE_ICON_PROOF") {
-            let pixels: Vec<u8> = colors.into_iter().flatten().collect();
-            std::fs::write(path, pixels).unwrap();
-        }
     }
 }
 
@@ -658,63 +616,115 @@ unsafe fn paint(hwnd: HWND, dc: HDC) {
         GetClientRect(hwnd, &mut r);
         STATE.with(|s| {
             if let Some(ui) = s.borrow_mut().as_mut() {
-                ui.renderer.paint(
-                    dc,
-                    (r.right, r.bottom),
-                    &ui.palette,
-                    &ui.snapshot,
-                    ui.details,
-                );
+                if ui.panel == Panel::Overview {
+                    ui.renderer.paint(
+                        dc,
+                        (r.right, r.bottom),
+                        &ui.palette,
+                        &ui.snapshot,
+                        &ui.config,
+                    );
+                } else {
+                    ui.renderer.paint_list(
+                        dc,
+                        (r.right, r.bottom),
+                        &ui.palette,
+                        &ui.list,
+                        ui.panel,
+                    );
+                }
             }
         });
     }
 }
 
-unsafe fn title_theme(hwnd: HWND, dark: bool) {
-    let value = i32::from(dark);
-    unsafe {
-        DwmSetWindowAttribute(hwnd, 20, (&value as *const i32).cast(), 4);
+unsafe fn title_theme(hwnd: HWND, dark: bool, palette: &Palette) {
+    let system_default = 0xffffffff;
+    let colors = if palette.contrast {
+        // DWM selects the active and inactive caption colors for the contrast theme.
+        [system_default; 3]
+    } else {
+        [palette.bg, palette.fg, palette.line]
+    };
+    for (attr, value) in [
+        (
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            u32::from(dark && !palette.contrast),
+        ),
+        (DWMWA_CAPTION_COLOR, colors[0]),
+        (DWMWA_TEXT_COLOR, colors[1]),
+        (DWMWA_BORDER_COLOR, colors[2]),
+    ] {
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attr as u32,
+                std::ptr::from_ref(&value).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
     }
 }
 
 unsafe fn apply_theme(hwnd: HWND) {
-    let dark = STATE.with(|s| {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+    let appearance = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let ui = s.as_mut()?;
-        let dark = preferences::dark(ui.config.theme);
-        ui.palette = Palette::new(dark);
-        Some(dark)
+        let skin = skins::get(ui.config.skin());
+        ui.dark = preferences::dark(ui.config.mode());
+        let palette = Palette::high_contrast().unwrap_or(skin.palette[usize::from(ui.dark)]);
+        if ui.palette != palette {
+            ui.renderer.clear_artwork();
+        }
+        ui.palette = palette;
+        ui.renderer.appearance(dpi, skin);
+        ui.taskbar = Taskbar::current();
+        update_tray(hwnd, ui, NIM_MODIFY);
+        Some((ui.dark, ui.palette))
     });
-    if let Some(dark) = dark {
+    if let Some((dark, palette)) = appearance {
         unsafe {
-            title_theme(hwnd, dark);
-            InvalidateRect(hwnd, null(), 1);
+            title_theme(hwnd, dark, &palette);
+            InvalidateRect(hwnd, null(), 0);
         }
     }
 }
 
 unsafe fn page(hwnd: HWND, detail: bool) {
-    let control = STATE.with(|s| {
+    let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+    STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let ui = s.as_mut()?;
-        ui.details = detail;
+        let Some(ui) = s.as_mut() else {
+            return;
+        };
+        let page = if detail {
+            Panel::Details
+        } else {
+            Panel::Overview
+        };
+        if ui.panel != page {
+            ui.list = List::default();
+        }
+        ui.panel = page;
+        if visible {
+            ui.monitor.panel(Some(detail));
+        }
         if detail {
             ui.replay = history::nearest(&ui.data, ui.snapshot.active_events.clone(), None)
                 .ok()
                 .flatten();
         }
-        Some(ui.readout)
     });
-    unsafe {
-        if let Some(control) = control {
-            ShowWindow(control, if detail { SW_SHOWNA } else { SW_HIDE });
-            refresh(hwnd);
-        }
-    }
+    unsafe { refresh(hwnd) };
 }
 
 unsafe fn settings(hwnd: HWND) {
-    let Some(cfg) = STATE.with(|s| s.borrow().as_ref().map(|ui| ui.config.clone())) else {
+    let Some((cfg, notifications)) = STATE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|ui| (ui.config.clone(), ui.notifications))
+    }) else {
         return;
     };
     unsafe {
@@ -722,6 +732,13 @@ unsafe fn settings(hwnd: HWND) {
         if menu.is_null() {
             return;
         }
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            CONNECT_MENU as usize,
+            wide("Connect AI apps…").as_ptr(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         let group = |name: &str, items: &[(u32, String, bool)]| {
             let sub = CreatePopupMenu();
             for (id, label, selected) in items {
@@ -734,13 +751,11 @@ unsafe fn settings(hwnd: HWND) {
             }
             AppendMenuW(menu, MF_POPUP, sub as usize, wide(name).as_ptr());
         };
-        group(
-            "Appearance",
-            &[
-                (100, "Use Windows theme".into(), cfg.theme == Theme::System),
-                (101, "Light".into(), cfg.theme == Theme::Light),
-                (102, "Dark".into(), cfg.theme == Theme::Dark),
-            ],
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            APPEARANCE_MENU as usize,
+            wide("Appearance…").as_ptr(),
         );
         group(
             "Sample interval while closed",
@@ -749,6 +764,16 @@ unsafe fn settings(hwnd: HWND) {
                     110 + v,
                     format!("{v} seconds"),
                     cfg.sample_seconds == v as u64,
+                )
+            }),
+        );
+        group(
+            "CPU heat threshold",
+            &[80, 85, 90, 95, 100].map(|n| {
+                (
+                    160 + (n - 80) / 5,
+                    format!("{n} °C"),
+                    cfg.cpu_heat_c == n as f64,
                 )
             }),
         );
@@ -781,6 +806,20 @@ unsafe fn settings(hwnd: HWND) {
                     cfg.limits.vram_pct == n as f64,
                 )
             }),
+        );
+        group(
+            "Notifications",
+            &[
+                (170, "Heat".into(), notifications.heat),
+                (171, "Memory pressure".into(), notifications.memory),
+                (172, "Low disk space".into(), notifications.disk),
+                (173, "Claim refused".into(), notifications.claims),
+                (
+                    SLOT_NOTICES,
+                    "Slot granted".into(),
+                    notifications.slot_granted,
+                ),
+            ],
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         let login = preferences::login_enabled();
@@ -819,6 +858,14 @@ unsafe fn settings(hwnd: HWND) {
 }
 
 unsafe fn configure(hwnd: HWND, id: u32) {
+    if id == CONNECT_MENU {
+        unsafe { show_connect(hwnd, None) };
+        return;
+    }
+    if id == APPEARANCE_MENU {
+        unsafe { show_appearance(hwnd) };
+        return;
+    }
     let result: Result<()> = (|| {
         if id == 150 {
             return preferences::set_login(!preferences::login_enabled()?);
@@ -828,18 +875,33 @@ unsafe fn configure(hwnd: HWND, id: u32) {
             let Some(ui) = s.as_mut() else {
                 return Ok(());
             };
-            let mut cfg = Config::read(&ui.data)?;
-            match id {
-                100 => cfg.theme = Theme::System,
-                101 => cfg.theme = Theme::Light,
-                102 => cfg.theme = Theme::Dark,
+            if (170..=173).contains(&id) || id == SLOT_NOTICES {
+                let mut notifications = ui.notifications;
+                let enabled = match id {
+                    170 => &mut notifications.heat,
+                    171 => &mut notifications.memory,
+                    172 => &mut notifications.disk,
+                    SLOT_NOTICES => &mut notifications.slot_granted,
+                    _ => &mut notifications.claims,
+                };
+                *enabled = !*enabled;
+                notifications.save(&ui.data)?;
+                ui.notifications = notifications;
+                return Ok(());
+            }
+            let cfg = Config::update(&ui.data, |cfg| match id {
+                100..=102 => {
+                    let mode = [Theme::System, Theme::Light, Theme::Dark][(id - 100) as usize];
+                    cfg.theme = mode;
+                    cfg.mode = Some(mode);
+                }
                 112 | 114 | 118 => cfg.sample_seconds = (id - 110) as u64,
+                160..=164 => cfg.cpu_heat_c = (80 + 5 * (id - 160)) as f64,
                 120..=123 => cfg.gpu_heat_c = (75 + 5 * (id - 120)) as f64,
                 130..=133 => cfg.limits.commit_pct = (80 + 5 * (id - 130)) as f64,
                 140..=143 => cfg.limits.vram_pct = (80 + 5 * (id - 140)) as f64,
-                _ => return Ok(()),
-            }
-            cfg.save(&ui.data)?;
+                _ => {}
+            })?;
             ui.monitor.configure(cfg.clone());
             ui.config = cfg;
             Ok(())
@@ -859,199 +921,48 @@ unsafe fn configure(hwnd: HWND, id: u32) {
     }
 }
 
-#[derive(Default)]
-struct DetailText(Vec<u16>);
-
-impl Write for DetailText {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        for unit in text.encode_utf16() {
-            if unit == 10 {
-                self.0.push(13);
+unsafe fn show_appearance(hwnd: HWND) {
+    STATE.with(|s| {
+        if let Some(ui) = s.borrow_mut().as_mut() {
+            if ui.panel != Panel::Appearance {
+                ui.panel = Panel::Appearance;
+                ui.monitor.panel(None);
+                ui.list = List::default();
             }
-            self.0.push(unit);
+            ui.list.lines = panels::appearance(&ui.config);
         }
-        Ok(())
+    });
+    unsafe {
+        InvalidateRect(hwnd, null(), 0);
     }
 }
 
-fn render(s: &Snapshot, replay: Option<&Event>, body: &mut DetailText) {
-    if let Some(notice) = &s.notice {
-        let _ = write!(body, "Sampler stopped\n{notice}");
-        return;
-    }
-    let r = &s.reading;
-    if r.sampled_at == 0 {
-        let _ = body.write_str("Waiting for the first sensor sample…");
-        return;
-    }
-    let m = |v| metric(v, 1);
-
-    let _ = writeln!(body, "\n{}", health(s).label());
-    if let Some(e) = s
-        .active_events
-        .iter()
-        .chain(replay)
-        .max_by_key(|e| (e.end, e.peak_at))
-    {
-        let _ = writeln!(body, "\nLatest event   ·   {}", e.cause.label());
-        if let Some(time) = chrono::DateTime::from_timestamp(e.peak_at as i64, 0) {
-            use chrono::Timelike;
-            let local = time.with_timezone(&chrono::Local);
-            let _ = writeln!(
-                body,
-                "Peak {:02}:{:02}:{:02}   ·   duration {} s",
-                local.hour(),
-                local.minute(),
-                local.second(),
-                e.end.saturating_sub(e.start)
-            );
+unsafe fn change_appearance(hwnd: HWND, skin: Option<SkinId>, mode: Option<Theme>) {
+    let result = STATE.with(|s| -> Result<()> {
+        if let Some(ui) = s.borrow_mut().as_mut() {
+            ui.config = Config::update(&ui.data, |config| {
+                if let Some(skin) = skin {
+                    config.skin = Some(skin);
+                }
+                if let Some(mode) = mode {
+                    config.theme = mode;
+                    config.mode = Some(mode);
+                }
+            })?;
         }
-        let _ = writeln!(
-            body,
-            "Commit {}%  ·  GPU {} °C  ·  VRAM {} GiB",
-            m(e.peak.commit_pct),
-            m(e.peak.gpu.as_ref().and_then(|g| g.temp_c)),
-            m(e.peak.gpu.as_ref().and_then(|g| g.used_gb))
-        );
-        for model in &e.models {
-            let _ = writeln!(body, "{} · {} GiB at peak", model.name, m(model.vram_gb));
-        }
-        if let Some(top) = e.activity.top_memory.first() {
-            let _ = writeln!(
-                body,
-                "Largest process   {} · {:.2} GiB",
-                top.name, top.working_set_gb
-            );
-        }
-    } else {
-        let _ = writeln!(body, "\nLATEST EVENT\nNo pressure events recorded");
-    }
-    for cause in &s.pressure {
-        let _ = writeln!(body, "{}", cause.label());
-    }
-    let gpu = r.gpu.as_ref();
-    let _ = writeln!(
-        body,
-        "\nHARDWARE\nCPU    {}%   ·   {} MHz",
-        m(r.cpu_pct),
-        metric(r.cpu_mhz, 0)
-    );
-    if let Some(temp) = r.cpu_temp_c {
-        let _ = write!(body, "CPU package {temp:.1} °C");
-    } else {
-        let _ = body.write_str("CPU stress proxy");
-    }
-    let _ = writeln!(
-        body,
-        "   ·   {}   ·   {}",
-        r.cpu_stress.as_deref().unwrap_or("Utility unavailable"),
-        r.power_plan.as_deref().unwrap_or("Power plan unavailable")
-    );
-    let _ = writeln!(
-        body,
-        "{}    {} °C   ·   {} W   ·   {}% utilization",
-        gpu.and_then(|g| g.name.as_deref()).unwrap_or("GPU"),
-        m(gpu.and_then(|g| g.temp_c)),
-        m(gpu.and_then(|g| g.power_w)),
-        m(gpu.and_then(|g| g.utilization_pct))
-    );
-    let _ = writeln!(
-        body,
-        "VRAM   {} / {} GiB",
-        m(gpu.and_then(|g| g.used_gb)),
-        m(gpu.and_then(|g| g.total_gb))
-    );
-    let _ = writeln!(
-        body,
-        "Commit   {} / {} GiB ({}%)   ·   {} GiB RAM available",
-        m(r.commit_gb),
-        m(r.commit_limit_gb),
-        m(r.commit_pct),
-        m(r.available_gb)
-    );
-    let _ = writeln!(
-        body,
-        "{}    {} / {} GiB free   ·   {} MB/s",
-        r.disk_volume,
-        m(r.disk_free_gb),
-        m(r.disk_total_gb),
-        m(r.disk_mb_s)
-    );
-
-    let status = s.keep_awake.as_ref().map_or("Unavailable", |k| {
-        match (
-            k.error.is_some(),
-            k.active,
-            k.holding_slots,
-            k.active_agent,
-            k.idle_grace,
-        ) {
-            (true, _, _, _, _) => "Windows power request failed",
-            (_, false, _, _, _) => "Idle",
-            (_, _, true, true, _) => "On · holds and agent activity",
-            (_, _, true, _, _) => "On · active holds",
-            (_, _, _, true, _) => "On · agent activity",
-            (_, _, _, _, true) => "On · idle grace",
-            _ => "On",
-        }
+        Ok(())
     });
-    let _ = writeln!(body, "\nKEEP AWAKE    {status}\n\nRESOURCE HOLDS");
-    if s.holders.is_empty() {
-        let _ = writeln!(body, "No active holds");
-    }
-    for h in &s.holders {
-        let min = h.expires_at.saturating_sub(r.sampled_at).div_ceil(60);
-        let _ = writeln!(
-            body,
-            "{} · {} ({} min)\n  {:.1} GiB VRAM · {:.1} GiB RAM · {:.1}% CPU",
-            h.agent, h.reason, min, h.budget.vram_gb, h.budget.ram_gb, h.budget.cpu_pct
-        );
-    }
-    let _ = writeln!(body, "\nDETECTED MODELS");
-    if s.ollama_available == Some(false) {
-        let _ = writeln!(body, "Ollama status unavailable");
-    }
-    if s.models.is_empty() {
-        let _ = writeln!(body, "No model signatures detected");
-    }
-    for model in &s.models {
-        let _ = writeln!(
-            body,
-            "{} · {} · {} GiB VRAM",
-            model.name,
-            model.runtime,
-            m(model.vram_gb)
-        );
-    }
-    let _ = writeln!(body, "\nDUPLICATE MCP PROCESSES");
-    if s.duplicates.is_empty() {
-        let _ = writeln!(body, "No duplicate MCP groups detected");
-    }
-    for group in &s.duplicates {
-        let _ = writeln!(
-            body,
-            "{} · {} instances · {:.2} GiB working set",
-            group.server, group.instances, group.working_set_gb
-        );
-    }
-    let _ = writeln!(body, "\nSTORAGE HOT SPOTS");
-    match &s.storage {
-        Some(report) => {
-            if report.partial {
-                let _ = writeln!(body, "Partial scan · sizes are lower bounds");
-            }
-            for folder in &report.folders {
-                let _ = writeln!(body, "{} · {:.2} GiB", folder.path, folder.estimated_gb);
-            }
-        }
-        None => {
-            let _ = writeln!(body, "Scanning folder sizes…");
-        }
-    }
-    if !r.unavailable.is_empty() {
-        let _ = writeln!(body, "\nUNAVAILABLE COUNTERS");
-        for warning in &r.unavailable {
-            let _ = writeln!(body, "{warning}");
+    unsafe {
+        if let Err(err) = result {
+            MessageBoxW(
+                hwnd,
+                wide(&err.to_string()).as_ptr(),
+                wide("LotusPulse appearance").as_ptr(),
+                MB_ICONERROR,
+            );
+        } else {
+            apply_theme(hwnd);
+            show_appearance(hwnd);
         }
     }
 }

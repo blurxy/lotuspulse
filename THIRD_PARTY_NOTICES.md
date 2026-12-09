@@ -47,6 +47,7 @@ The Windows x64 workspace resolves the following registry packages, including bu
 | idna_adapter 1.2.2 | Apache-2.0 OR MIT |
 | indexmap 2.14.2 | Apache-2.0 OR MIT |
 | itoa 1.0.19 | MIT OR Apache-2.0 |
+| jsonc-parser 0.34.2 | MIT |
 | libc 0.2.191 | MIT OR Apache-2.0 |
 | litemap 0.8.3 | Unicode-3.0 |
 | litrs 1.1.0 | MIT OR Apache-2.0 |
@@ -92,6 +93,10 @@ The Windows x64 workspace resolves the following registry packages, including bu
 | tokio 1.54.1 | MIT |
 | tokio-macros 2.7.2 | MIT |
 | tokio-util 0.7.20 | MIT |
+| toml_datetime 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_edit 0.25.21+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_parser 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_writer 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 |
 | tracing 0.1.44 | MIT |
 | tracing-attributes 0.1.31 | MIT |
 | tracing-core 0.1.36 | MIT |
@@ -117,6 +122,7 @@ The Windows x64 workspace resolves the following registry packages, including bu
 | windows-strings 0.4.2 | MIT OR Apache-2.0 |
 | windows-sys 0.61.2 | MIT OR Apache-2.0 |
 | windows-threading 0.1.0 | MIT OR Apache-2.0 |
+| winnow 1.0.5 | MIT |
 | writeable 0.6.4 | Unicode-3.0 |
 | yoke 0.8.4 | Unicode-3.0 |
 | yoke-derive 0.8.4 | Unicode-3.0 |
@@ -4675,3 +4681,83 @@ MIT License
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 ~~~~
+
+
+### Notice 68
+
+Packages: `jsonc-parser`
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2020 David Sherret
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Notice 69
+
+Packages: `toml_datetime`, `toml_edit`, `toml_parser`, `toml_writer`
+
+```text
+Copyright (c) Individual contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Notice 70
+
+Packages: `winnow`
+
+```text
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```

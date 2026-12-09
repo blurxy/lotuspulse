@@ -2,13 +2,14 @@ use crate::{Config, GIB, Result, now, read_json, wide, write_json};
 use crate::{
     advisors::{DiskAlert, Duplicate, StorageReport, scan_home},
     history::{self, Cause, Event, Recorder},
+    mcp_advisor,
     sensors::{GpuProcesses, NativeSensors, Reading},
     slots::{Hold, Store, process_alive},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
-    ffi::OsString,
+    collections::HashSet,
+    ffi::OsStr,
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
     ptr::null_mut,
@@ -31,14 +32,18 @@ use windows_sys::Win32::{
 const CLOSED_INTERVAL: Duration = Duration::from_secs(4);
 const OPEN_INTERVAL: Duration = Duration::from_secs(1);
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(20);
+const MCP_ADVISOR_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_GRACE: Duration = Duration::from_secs(45);
-const FRESH_SECS: u64 = 12;
+const FRESH_SECS: u64 = 10;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Model {
     pub name: String,
     pub runtime: String,
     pub pid: Option<u32>,
+    /// Runner PIDs shared by the Ollama model group when attribution is ambiguous.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ollama_runner_pids: Vec<u32>,
     pub vram_gb: Option<f64>,
     pub expires_at: Option<String>,
 }
@@ -86,6 +91,8 @@ pub struct Snapshot {
     pub active_events: Vec<Event>,
     pub pressure: Vec<Cause>,
     pub duplicates: Vec<Duplicate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_advisor: Option<mcp_advisor::Report>,
     pub storage: Option<StorageReport>,
     pub disk_alert: DiskAlert,
     pub notice: Option<String>,
@@ -94,56 +101,121 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn cached(data: &Path) -> Result<Option<Self>> {
         let cache = read_json::<Self>(&data.join("latest.json"))?;
-        Ok(cache.filter(|cache| {
-            cache.sampler_pid != 0
-                && process_alive(cache.sampler_pid)
-                && cache.reading.sampled_at <= now()
-                && history::age(cache.reading.sampled_at) <= FRESH_SECS
-        }))
+        Ok(cache
+            .filter(|cache| {
+                cache.source == "tray"
+                    && cache.sampler_pid != 0
+                    && fresh_sample(cache.reading.sampled_at, now())
+                    && process_alive(cache.sampler_pid)
+            })
+            .map(|mut cache| {
+                (
+                    cache.reading.cpu_temp_c,
+                    cache.reading.cpu_temp_error,
+                    cache.reading.cpu_temp_helper_online,
+                ) = crate::cpu_temp::read_temperature(data);
+                cache
+            }))
     }
 
     pub fn status(data: &Path) -> Result<Self> {
-        let mut snapshot = match Self::cached(data)? {
+        let mut snapshot = match Self::sampling_source(data)? {
             Some(cache) => cache,
             None => {
-                let mut sensors = NativeSensors::new()?;
+                let mut sensors = NativeSensors::new(data)?;
                 thread::sleep(Duration::from_millis(275));
                 let reading = sensors.read()?;
                 let gpu_total = reading.gpu.as_ref().and_then(|gpu| gpu.total_gb);
-                let discovery = Discovery::new().refresh(&GpuProcesses::new()?, gpu_total)?;
-                let config = Config::read(data)?;
-                let pressure = history::pressure(&reading, &config);
+                let discovery =
+                    Discovery::new().refresh(&GpuProcesses::new()?, gpu_total, false)?;
                 Self {
                     source: "direct".into(),
                     reading,
-                    pressure,
                     activity: discovery.activity,
                     models: discovery.models,
                     ollama_available: discovery.ollama_available,
-                    duplicates: discovery.duplicates,
                     disk_alert: read_json(&data.join("disk-alert.json"))?.unwrap_or_default(),
                     ..Self::default()
                 }
             }
         };
+        snapshot.pressure = history::pressure(&snapshot.reading, &Config::read(data)?);
         snapshot.sample_age_secs = history::age(snapshot.reading.sampled_at);
         snapshot.holders = Store::new(data)?.status()?;
         Ok(snapshot)
     }
 
     pub fn for_admission(data: &Path) -> Result<Reading> {
-        if let Some(cache) = Self::cached(data)? {
+        if let Some(cache) = Self::sampling_source(data)? {
             return Ok(cache.reading);
         }
-        let mut sensors = NativeSensors::new()?;
+        let mut sensors = NativeSensors::new(data)?;
         thread::sleep(Duration::from_millis(275));
         sensors.read()
+    }
+
+    fn sampling_source(data: &Path) -> Result<Option<Self>> {
+        if let Some(snapshot) = Self::cached(data)? {
+            return Ok(Some(snapshot));
+        }
+        if crate::instance::Instance::running(data)? || legacy_sampler_running(data)? {
+            Err("LotusPulse tray is running. Wait for a fresh sample and retry.".into())
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn fresh_sample(sampled_at: u64, at: u64) -> bool {
+    sampled_at != 0
+        && at
+            .checked_sub(sampled_at)
+            .is_some_and(|age| age < FRESH_SECS)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_sampling_rejects_missing_future_and_ten_second_old_readings() {
+        assert!(fresh_sample(100, 100));
+        assert!(fresh_sample(100, 109));
+        assert!(!fresh_sample(100, 110));
+        assert!(!fresh_sample(101, 100));
+        assert!(!fresh_sample(0, 0));
+    }
+
+    #[test]
+    fn running_instance_with_missing_cache_never_selects_direct_sampling() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        assert!(Snapshot::sampling_source(&data).unwrap().is_none());
+        let _tray = crate::instance::Instance::start(&data).unwrap().unwrap();
+        assert!(Snapshot::sampling_source(&data).is_err());
+    }
+}
+
+fn legacy_sampler_running(data: &Path) -> Result<bool> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data.join("monitor.lock"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }
 
 enum Control {
     Configure(Config),
-    Panel(bool),
+    Panel(Option<bool>),
     Stop,
 }
 
@@ -193,8 +265,8 @@ impl Monitor {
         })
     }
 
-    pub fn panel(&self, open: bool) {
-        let _ = self.control.send(Control::Panel(open));
+    pub fn panel(&self, details_if_open: Option<bool>) {
+        let _ = self.control.send(Control::Panel(details_if_open));
     }
     pub fn latest(&self) -> Option<Snapshot> {
         self.snapshots.try_iter().last()
@@ -226,7 +298,7 @@ fn run(
     snapshots: &mpsc::SyncSender<Snapshot>,
     on_update: &impl Fn(),
 ) -> Result<()> {
-    let mut sensors = NativeSensors::new()?;
+    let mut sensors = NativeSensors::new(&data)?;
     let discovery_worker = DiscoveryWorker::new()?;
     let mut discovery = DiscoveryReport::default();
     thread::sleep(Duration::from_millis(275));
@@ -235,7 +307,7 @@ fn run(
     let alert_file = data.join("disk-alert.json");
     let mut alert: DiskAlert = read_json(&alert_file)?.unwrap_or_default();
     let mut awake = PowerRequest::default();
-    let mut panel = false;
+    let mut panel = None;
     let mut last_discovery: Option<Instant> = None;
     let mut last_storage: Option<Instant> = None;
     let mut last_agent_activity: Option<Instant> = None;
@@ -253,7 +325,10 @@ fn run(
                 .iter()
                 .any(|cause| !previous_pressure.contains(cause));
         if discovery_due {
-            discovery_worker.request(reading.gpu.as_ref().and_then(|gpu| gpu.total_gb));
+            discovery_worker.request(
+                reading.gpu.as_ref().and_then(|gpu| gpu.total_gb),
+                panel != Some(false),
+            );
             last_discovery = Some(Instant::now());
         }
         if let Some(report) = discovery_worker.latest()? {
@@ -329,7 +404,14 @@ fn run(
             keep_awake: Some(keep_awake),
             active_events: recorder.live_events(),
             pressure,
-            duplicates: discovery.duplicates.clone(),
+            duplicates: discovery
+                .mcp_advisor
+                .iter()
+                .flat_map(|report| &report.sessions)
+                .flat_map(|session| &session.duplicates)
+                .cloned()
+                .collect(),
+            mcp_advisor: discovery.mcp_advisor.clone(),
             storage: storage.clone(),
             disk_alert: alert.clone(),
             notice: None,
@@ -338,7 +420,7 @@ fn run(
         let _ = snapshots.try_send(snapshot);
         on_update();
 
-        let interval = if panel {
+        let interval = if panel.is_some() {
             OPEN_INTERVAL
         } else {
             Duration::from_secs(config.sample_seconds)
@@ -362,12 +444,12 @@ struct DiscoveryReport {
     activity: Activity,
     models: Vec<Model>,
     agent_active: bool,
-    duplicates: Vec<Duplicate>,
+    mcp_advisor: Option<mcp_advisor::Report>,
     ollama_available: Option<bool>,
 }
 
 struct DiscoveryWorker {
-    request: Option<mpsc::SyncSender<Option<f64>>>,
+    request: Option<mpsc::SyncSender<(Option<f64>, bool)>>,
     reports: mpsc::Receiver<Result<DiscoveryReport>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -387,8 +469,8 @@ impl DiscoveryWorker {
                         return;
                     }
                 };
-                while let Ok(gpu_total) = refresh.recv() {
-                    let report = discovery.refresh(&gpu, gpu_total);
+                while let Ok((gpu_total, run_advisor)) = refresh.recv() {
+                    let report = discovery.refresh(&gpu, gpu_total, run_advisor);
                     let failed = report.is_err();
                     if publish.send(report).is_err() || failed {
                         return;
@@ -402,9 +484,9 @@ impl DiscoveryWorker {
         })
     }
 
-    fn request(&self, gpu_total: Option<f64>) {
+    fn request(&self, gpu_total: Option<f64>, run_advisor: bool) {
         if let Some(request) = &self.request {
-            let _ = request.try_send(gpu_total);
+            let _ = request.try_send((gpu_total, run_advisor));
         }
     }
 
@@ -425,6 +507,7 @@ impl Drop for DiscoveryWorker {
 struct Discovery {
     system: System,
     http: ureq::Agent,
+    mcp_advisor: Option<(Instant, mcp_advisor::Report)>,
 }
 
 impl Discovery {
@@ -437,10 +520,16 @@ impl Discovery {
         Self {
             system: System::new(),
             http: config.into(),
+            mcp_advisor: None,
         }
     }
 
-    fn refresh(&mut self, gpu: &GpuProcesses, gpu_total: Option<f64>) -> Result<DiscoveryReport> {
+    fn refresh(
+        &mut self,
+        gpu: &GpuProcesses,
+        gpu_total: Option<f64>,
+        run_advisor: bool,
+    ) -> Result<DiscoveryReport> {
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
@@ -455,7 +544,6 @@ impl Discovery {
         let mut leaders = Vec::new();
         let mut signature_models = Vec::new();
         let mut agents = HashSet::<Pid>::new();
-        let mut duplicate_groups = BTreeMap::<Vec<OsString>, Duplicate>::new();
         let processes = self.system.processes();
 
         for (pid, process) in processes {
@@ -511,37 +599,17 @@ impl Discovery {
             let pid_value = pid.as_u32();
             let gpu_dedicated_gb = gpu_memory.values.get(&pid_value).copied();
             if let Some(runtime) = runtime {
-                signature_models.push(Model {
-                    name: runtime.into(),
-                    runtime: "process signature".into(),
-                    pid: Some(pid_value),
-                    vram_gb: gpu_dedicated_gb,
-                    expires_at: None,
-                });
-            }
-            if !process.cmd().is_empty()
-                && let Some(server) = [
-                    "windows-mcp",
-                    "cc-memory-shared",
-                    "browser-use",
-                    "playwright-mcp",
-                ]
-                .into_iter()
-                .find(|signature| contains(signature))
-                .or_else(|| {
-                    name.ends_with("-mcp.exe")
-                        .then_some(name.trim_end_matches(".exe"))
-                })
-            {
-                let group = duplicate_groups
-                    .entry(process.cmd().to_vec())
-                    .or_insert_with(|| Duplicate {
-                        server: server.into(),
-                        instances: 0,
-                        working_set_gb: 0.0,
-                    });
-                group.instances += 1;
-                group.working_set_gb += process.memory() as f64 / GIB;
+                let parent_name = process
+                    .parent()
+                    .and_then(|pid| processes.get(&pid))
+                    .filter(|parent| parent.start_time() <= process.start_time())
+                    .map(Process::name);
+                signature_models.push(signature_model(
+                    runtime,
+                    pid_value,
+                    gpu_dedicated_gb,
+                    parent_name,
+                ));
             }
             leaders.push(Leader {
                 pid: pid_value,
@@ -560,12 +628,14 @@ impl Discovery {
         let agent_active = processes
             .values()
             .any(|process| liveness(process, processes, &agents));
-        let mut duplicates: Vec<_> = duplicate_groups
-            .into_values()
-            .filter(|group| group.instances > 1)
-            .collect();
-        duplicates.sort_by(|a, b| b.working_set_gb.total_cmp(&a.working_set_gb));
-        duplicates.truncate(12);
+        if run_advisor
+            && self
+                .mcp_advisor
+                .as_ref()
+                .is_none_or(|(last, _)| last.elapsed() >= MCP_ADVISOR_INTERVAL)
+        {
+            self.mcp_advisor = Some((Instant::now(), mcp_advisor::collect(&self.system)));
+        }
         let top = |value: fn(&Leader) -> f64| {
             let mut leaders = leaders.clone();
             leaders.retain(|process| value(process) > 0.0);
@@ -583,14 +653,12 @@ impl Discovery {
         };
         let ollama = self.ollama();
         let ollama_available = Some(ollama.is_some());
-        let mut models = ollama.unwrap_or_default();
-        models.extend(signature_models);
-        models.truncate(32);
+        let models = merge_models(ollama.unwrap_or_default(), signature_models);
         Ok(DiscoveryReport {
             activity,
             models,
             agent_active,
-            duplicates,
+            mcp_advisor: self.mcp_advisor.as_ref().map(|(_, report)| report.clone()),
             ollama_available,
         })
     }
@@ -624,11 +692,126 @@ impl Discovery {
                         .collect(),
                     runtime: "Ollama".into(),
                     pid: None,
+                    ollama_runner_pids: Vec::new(),
                     vram_gb: model.size_vram.map(|v| v as f64 / GIB),
                     expires_at: model.expires_at,
                 })
                 .collect(),
         )
+    }
+}
+
+const OLLAMA_RUNNER: &str = "Ollama runner";
+
+fn signature_model(
+    name: &str,
+    pid: u32,
+    vram_gb: Option<f64>,
+    parent_name: Option<&OsStr>,
+) -> Model {
+    let runtime = if name == "llama.cpp"
+        && parent_name.is_some_and(|parent| parent.eq_ignore_ascii_case(OsStr::new("ollama.exe")))
+    {
+        OLLAMA_RUNNER
+    } else {
+        "process signature"
+    };
+    Model {
+        name: name.into(),
+        runtime: runtime.into(),
+        pid: Some(pid),
+        ollama_runner_pids: Vec::new(),
+        vram_gb,
+        expires_at: None,
+    }
+}
+
+fn merge_models(mut models: Vec<Model>, mut signatures: Vec<Model>) -> Vec<Model> {
+    if !models.is_empty() {
+        let mut runner_pids = Vec::new();
+        signatures.retain(|model| {
+            if model.runtime == OLLAMA_RUNNER {
+                runner_pids.extend(model.pid);
+                false
+            } else {
+                true
+            }
+        });
+        runner_pids.sort_unstable();
+        if let ([model], [pid]) = (models.as_mut_slice(), runner_pids.as_slice()) {
+            model.pid = Some(*pid);
+        } else if !runner_pids.is_empty() {
+            // /api/ps supplies no mapping from runner PIDs to individual models.
+            for model in &mut models {
+                model.ollama_runner_pids.clone_from(&runner_pids);
+            }
+        }
+    }
+    models.extend(signatures);
+    models.truncate(32);
+    models
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ollama_model(name: &str) -> Model {
+        Model {
+            name: name.into(),
+            runtime: "Ollama".into(),
+            pid: None,
+            ollama_runner_pids: Vec::new(),
+            vram_gb: Some(8.0),
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn merges_ollama_child_runner() {
+        let runner = signature_model("llama.cpp", 42, Some(9.0), Some(OsStr::new("Ollama.exe")));
+        let models = merge_models(vec![ollama_model("qwen")], vec![runner]);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].name, "qwen");
+        assert_eq!(models[0].pid, Some(42));
+        assert_eq!(models[0].vram_gb, Some(8.0));
+    }
+
+    #[test]
+    fn keeps_standalone_llama_server() {
+        let runner = signature_model("llama.cpp", 42, Some(9.0), Some(OsStr::new("pwsh.exe")));
+        let models = merge_models(vec![ollama_model("qwen")], vec![runner]);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].pid, None);
+        assert_eq!(models[1].runtime, "process signature");
+        assert_eq!(models[1].pid, Some(42));
+    }
+
+    #[test]
+    fn keeps_ollama_runner_without_api_models() {
+        let runner = signature_model("llama.cpp", 42, Some(9.0), Some(OsStr::new("ollama.exe")));
+        let models = merge_models(Vec::new(), vec![runner]);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].runtime, "Ollama runner");
+        assert_eq!(models[0].pid, Some(42));
+        assert_eq!(models[0].vram_gb, Some(9.0));
+    }
+
+    #[test]
+    fn records_shared_runner_pids_for_multiple_ollama_models() {
+        let parent = Some(OsStr::new("ollama.exe"));
+        let models = merge_models(
+            vec![ollama_model("qwen"), ollama_model("gemma")],
+            vec![
+                signature_model("llama.cpp", 43, None, parent),
+                signature_model("llama.cpp", 42, None, parent),
+            ],
+        );
+        assert_eq!(models.len(), 2);
+        for model in models {
+            assert_eq!(model.pid, None);
+            assert_eq!(model.ollama_runner_pids, [42, 43]);
+        }
     }
 }
 

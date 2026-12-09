@@ -1,95 +1,250 @@
-use super::{TrayState, health};
-use lotuspulse_core::{monitor::Snapshot, wide};
-use std::{collections::VecDeque, fmt::Write, ptr::null_mut};
+use crate::{
+    Panel,
+    palette::Palette,
+    panels::{Action, BUTTON_WIDTH, FOOTER, List, TOP, Tone},
+    skins::Skin,
+    tray::{IconColors, Icons, TrayState, health},
+};
+use lotuspulse_core::{Config, history::Cause, monitor::Snapshot, wide};
+use std::{fmt::Write, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::{POINT, RECT},
+    Foundation::{POINT, RECT, SIZE},
     Graphics::Gdi::*,
+    UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx},
 };
 
-const WINDOW: u64 = 180;
-const LABELS: [&str; 5] = [
-    "GPU temperature",
-    "GPU power",
-    "CPU utility",
-    "Memory commit",
-    "VRAM",
-];
-const UNITS: [&str; 5] = [" °C", " W", "%", "%", " GiB"];
-
-#[derive(Default)]
-pub struct Chart {
-    points: VecDeque<(u64, [Option<f64>; 5])>,
+#[derive(Clone, Copy)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
-impl Chart {
-    pub fn record(&mut self, s: &Snapshot) {
-        let r = &s.reading;
-        if r.sampled_at == 0 {
-            return;
-        }
-        let gpu = r.gpu.as_ref();
-        let point = (
-            r.sampled_at,
-            [
-                gpu.and_then(|g| g.temp_c),
-                gpu.and_then(|g| g.power_w),
-                r.cpu_pct,
-                r.commit_pct,
-                gpu.and_then(|g| g.used_gb),
-            ],
-        );
-        if self.points.capacity() == 0 {
-            self.points.reserve_exact(WINDOW as usize + 1);
-        }
-        if self.points.back().is_some_and(|p| p.0 > point.0) {
-            self.points.clear();
-        }
-        if self.points.back().is_some_and(|p| p.0 == point.0) {
-            self.points.pop_back();
-        }
-        while self.points.front().is_some_and(|p| p.0 + WINDOW < point.0) {
-            self.points.pop_front();
-        }
-        self.points.push_back(point);
+
+impl Bounds {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+    pub fn inset(self, d: i32) -> Self {
+        Self::new(self.x + d, self.y + d, self.w - 2 * d, self.h - 2 * d)
     }
 }
 
-pub struct Palette {
-    pub bg: u32,
-    pub card: u32,
-    pub line: u32,
-    pub fg: u32,
-    pub sub: u32,
-    pub accent: u32,
-    pub warm: u32,
-    pub hot: u32,
-    pub tint: u32,
+pub struct Reading {
+    pub label: &'static str,
+    pub value: Option<f64>,
+    pub limit: Option<f64>,
+    pub unit: &'static str,
+    pub lower_limit: bool,
 }
-fn rgb(hex: u32) -> u32 {
-    ((hex & 255) << 16) | (hex & 0xff00) | (hex >> 16)
-}
-impl Palette {
-    pub fn new(dark: bool) -> Self {
-        let [bg, card, line, fg, sub, accent, warm, hot, tint] = if dark {
-            [
-                0x171b20, 0x20262c, 0x364047, 0xf2f6f7, 0xacb9bf, 0x73decc, 0xf4bb77, 0xff9285,
-                0x263a3a,
-            ]
+
+impl Reading {
+    fn new(
+        label: &'static str,
+        value: Option<f64>,
+        limit: Option<f64>,
+        unit: &'static str,
+    ) -> Self {
+        Self {
+            label,
+            value: value.filter(|n| n.is_finite()),
+            limit,
+            unit,
+            lower_limit: false,
+        }
+    }
+
+    pub fn fraction(&self) -> Option<f64> {
+        let (n, limit) = self.value.zip(self.limit)?;
+        if limit <= 0. {
+            return None;
+        }
+        Some(if self.lower_limit {
+            limit / n.max(limit)
         } else {
-            [
-                0xf0f4f4, 0xffffff, 0xd2dcdc, 0x142a2c, 0x496367, 0x096e68, 0x885100, 0xac392e,
-                0xdbedeb,
-            ]
+            n / limit
+        })
+    }
+
+    pub fn tint(&self, p: &Palette) -> u32 {
+        match self.value.zip(self.limit) {
+            Some((n, limit))
+                if (self.lower_limit && n <= limit) || (!self.lower_limit && n >= limit) =>
+            {
+                p.hot
+            }
+            _ => p.accent,
+        }
+    }
+
+    fn digits(&self) -> usize {
+        usize::from(self.unit == " GiB")
+    }
+}
+
+pub struct Overview<'a> {
+    pub state: TrayState,
+    pub headline: String,
+    pub secondary: String,
+    pub readings: [Reading; 6],
+    pub snapshot: &'a Snapshot,
+}
+
+impl<'a> Overview<'a> {
+    fn new(snapshot: &'a Snapshot, config: &Config) -> Self {
+        let r = &snapshot.reading;
+        let gpu = r.gpu.as_ref();
+        let state = health(snapshot);
+        let mut readings = [
+            Reading::new(
+                "CPU temperature",
+                r.cpu_temp_c,
+                Some(config.cpu_heat_c),
+                " °C",
+            ),
+            Reading::new(
+                "GPU temperature",
+                gpu.and_then(|g| g.temp_c),
+                Some(config.gpu_heat_c),
+                " °C",
+            ),
+            Reading::new("CPU utility", r.cpu_pct, Some(config.limits.cpu_pct), "%"),
+            Reading::new(
+                "Memory commit",
+                r.commit_pct,
+                Some(config.limits.commit_pct),
+                "%",
+            ),
+            Reading::new(
+                "VRAM",
+                gpu.and_then(|g| g.used_gb),
+                gpu.and_then(|g| g.total_gb)
+                    .map(|gb| gb * config.limits.vram_pct / 100.),
+                " GiB",
+            ),
+            Reading::new(
+                "Available RAM",
+                r.available_gb,
+                Some(config.limits.free_ram_gb),
+                " GiB",
+            ),
+        ];
+        readings[5].lower_limit = true;
+        let (headline, secondary) = match state {
+            TrayState::Held if let Some(h) = snapshot.holders.first() => (
+                format!("{} · {}", h.agent, h.reason),
+                format!(
+                    "Held for {} · {} remaining",
+                    duration(snapshot.reading.sampled_at.saturating_sub(h.claimed_at)),
+                    duration(h.expires_at.saturating_sub(snapshot.reading.sampled_at))
+                ),
+            ),
+            TrayState::CpuHot | TrayState::GpuHot | TrayState::BothHot => (
+                state.tip(snapshot),
+                if state == TrayState::BothHot {
+                    format!(
+                        "CPU limit {:.0} °C · GPU limit {:.0} °C",
+                        config.cpu_heat_c, config.gpu_heat_c
+                    )
+                } else {
+                    format!(
+                        "Thermal limit {:.0} °C",
+                        if state == TrayState::CpuHot {
+                            config.cpu_heat_c
+                        } else {
+                            config.gpu_heat_c
+                        }
+                    )
+                },
+            ),
+            TrayState::Pressure => (
+                snapshot
+                    .pressure
+                    .first()
+                    .map_or(state.label(), |cause| cause.label())
+                    .into(),
+                match snapshot.pressure.first() {
+                    Some(Cause::VramPressure) => {
+                        format!("VRAM limit {:.0}%", config.limits.vram_pct)
+                    }
+                    Some(Cause::LowRam) => format!(
+                        "Keep at least {:.1} GiB available.",
+                        config.limits.free_ram_gb
+                    ),
+                    _ => format!("Memory commit limit {:.0}%", config.limits.commit_pct),
+                },
+            ),
+            TrayState::Warning => (
+                r.disk_free_gb.map_or_else(
+                    || "System volume".into(),
+                    |gb| format!("{} · {gb:.1} GiB free", r.disk_volume),
+                ),
+                format!("Free space limit {:.1} GiB", config.low_disk_gb),
+            ),
+            TrayState::Unknown => (
+                snapshot.notice.clone().unwrap_or_else(|| {
+                    if r.sampled_at != 0 && r.cpu_temp_c.is_none() {
+                        "CPU temperature unavailable".into()
+                    } else {
+                        "Waiting for hardware readings".into()
+                    }
+                }),
+                r.cpu_temp_error.clone().unwrap_or_default(),
+            ),
+            TrayState::Busy => (
+                "Hardware is in use".into(),
+                "Check active workloads before starting a heavy job.".into(),
+            ),
+            _ => ("Machine ready".into(), "No active resource holds.".into()),
         };
         Self {
-            bg: rgb(bg),
-            card: rgb(card),
-            line: rgb(line),
-            fg: rgb(fg),
-            sub: rgb(sub),
-            accent: rgb(accent),
-            warm: rgb(warm),
-            hot: rgb(hot),
-            tint: rgb(tint),
+            state,
+            headline,
+            secondary,
+            readings,
+            snapshot,
+        }
+    }
+
+    pub fn keep_awake_label(&self) -> &'static str {
+        match &self.snapshot.keep_awake {
+            Some(k) if k.error.is_some() => "Unavailable",
+            Some(k) if k.active => "On",
+            Some(_) => "Idle",
+            None => "Pending",
+        }
+    }
+
+    pub fn state_color(&self, p: &Palette) -> u32 {
+        match self.state.shape() {
+            TrayState::CpuHot => p.hot,
+            TrayState::Busy | TrayState::Pressure | TrayState::Warning => p.warm,
+            TrayState::Unknown => p.sub,
+            _ => p.accent,
+        }
+    }
+}
+
+fn duration(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds} s")
+    } else {
+        format!("{} min", seconds / 60)
+    }
+}
+
+struct Artwork {
+    dc: HDC,
+    bitmap: HBITMAP,
+    original: HGDIOBJ,
+}
+
+impl Drop for Artwork {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.original);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
         }
     }
 }
@@ -99,22 +254,26 @@ pub struct Renderer {
     bitmap: HBITMAP,
     original: HGDIOBJ,
     size: (i32, i32),
-    fonts: [HFONT; 5],
+    fonts: [HFONT; 7],
+    skin: &'static Skin,
+    glyphs: Icons,
+    artwork: std::collections::HashMap<(u64, i32, i32), Artwork>,
     dpi: i32,
-    pub chart: Chart,
     scratch: String,
     utf: Vec<u16>,
 }
 impl Renderer {
-    pub fn new(dpi: i32) -> Self {
+    pub fn new(dpi: i32, skin: &'static Skin) -> Self {
         let mut this = Self {
             dc: null_mut(),
             bitmap: null_mut(),
             original: null_mut(),
             size: (0, 0),
-            fonts: [null_mut(); 5],
+            fonts: [null_mut(); 7],
+            skin,
+            glyphs: Icons::default(),
+            artwork: Default::default(),
             dpi: 0,
-            chart: Chart::default(),
             scratch: String::with_capacity(192),
             utf: Vec::with_capacity(200),
         };
@@ -122,14 +281,17 @@ impl Renderer {
         this
     }
     pub fn set_dpi(&mut self, dpi: i32) {
-        if dpi == self.dpi {
+        self.appearance(dpi, self.skin);
+    }
+    pub fn appearance(&mut self, dpi: i32, skin: &'static Skin) {
+        if dpi == self.dpi && std::ptr::eq(skin, self.skin) {
             return;
         }
+        self.clear_artwork();
         self.dpi = dpi;
-        for (font, (height, weight)) in
-            self.fonts
-                .iter_mut()
-                .zip([(12, 600), (14, 400), (16, 600), (25, 600), (13, 400)])
+        self.skin = skin;
+        for (font, crate::skins::Font(face, height, weight)) in
+            self.fonts.iter_mut().zip(skin.fonts)
         {
             unsafe {
                 if !font.is_null() {
@@ -149,7 +311,7 @@ impl Renderer {
                     0,
                     5,
                     0,
-                    wide("Segoe UI").as_ptr(),
+                    wide(face).as_ptr(),
                 );
             }
         }
@@ -157,7 +319,7 @@ impl Renderer {
     pub fn logical(&self, px: i32) -> i32 {
         px * 96 / self.dpi
     }
-    fn px(&self, v: i32) -> i32 {
+    pub fn px(&self, v: i32) -> i32 {
         v * self.dpi / 96
     }
     fn buffer(&mut self, target: HDC, size: (i32, i32)) -> bool {
@@ -186,7 +348,7 @@ impl Renderer {
         true
     }
 
-    fn block(&self, x: i32, y: i32, w: i32, h: i32, color: u32, radius: i32) {
+    pub fn block(&self, x: i32, y: i32, w: i32, h: i32, color: u32, radius: i32) {
         unsafe {
             SelectObject(self.dc, GetStockObject(DC_BRUSH));
             SelectObject(self.dc, GetStockObject(NULL_PEN));
@@ -202,7 +364,7 @@ impl Renderer {
             );
         }
     }
-    fn label(
+    pub fn label(
         &mut self,
         x: i32,
         y: i32,
@@ -213,13 +375,22 @@ impl Renderer {
         value: &str,
         right: bool,
     ) {
+        self.text(
+            Bounds::new(x, y, w, h),
+            font,
+            color,
+            value,
+            if right { DT_RIGHT } else { DT_LEFT },
+        );
+    }
+    fn text(&mut self, b: Bounds, font: usize, color: u32, value: &str, align: u32) {
         self.utf.clear();
         self.utf.extend(value.encode_utf16());
         let mut r = RECT {
-            left: self.px(x),
-            top: self.px(y),
-            right: self.px(x + w),
-            bottom: self.px(y + h),
+            left: self.px(b.x),
+            top: self.px(b.y),
+            right: self.px(b.x + b.w),
+            bottom: self.px(b.y + b.h),
         };
         unsafe {
             SelectObject(self.dc, self.fonts[font]);
@@ -229,15 +400,23 @@ impl Renderer {
                 self.utf.as_ptr(),
                 self.utf.len() as i32,
                 &mut r,
-                DT_SINGLELINE
-                    | DT_VCENTER
-                    | DT_NOPREFIX
-                    | DT_END_ELLIPSIS
-                    | if right { DT_RIGHT } else { 0 },
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | align,
             );
         }
     }
-    fn formatted(
+    /// Measures the selected GDI font in device pixels.
+    pub fn text_width(&mut self, font: usize, text: &str) -> i32 {
+        self.utf.clear();
+        self.utf.extend(text.encode_utf16());
+        let mut size = SIZE::default();
+        unsafe {
+            SelectObject(self.dc, self.fonts[font]);
+            GetTextExtentPoint32W(self.dc, self.utf.as_ptr(), self.utf.len() as i32, &mut size);
+        }
+        size.cx
+    }
+
+    pub fn formatted(
         &mut self,
         x: i32,
         y: i32,
@@ -254,300 +433,660 @@ impl Renderer {
         self.label(x, y, w, h, font, c, &buf, right);
         self.scratch = buf;
     }
-    fn spark(&self, index: usize, x: i32, y: i32, w: i32, h: i32, color: u32, line: u32) {
-        self.block(x, y + h, w, 1, line, 0);
-        let Some((now, _)) = self.chart.points.back() else {
-            return;
-        };
-        let mut low = f64::INFINITY;
-        let mut high = f64::NEG_INFINITY;
-        for (_, v) in &self.chart.points {
-            if let Some(n) = v[index] {
-                low = low.min(n);
-                high = high.max(n);
-            }
+    pub fn polygon(&self, x: i32, y: i32, points: &[(i32, i32)], color: u32) {
+        let mut vertices = [POINT::default(); 24];
+        for (point, &(dx, dy)) in vertices.iter_mut().zip(points) {
+            *point = POINT {
+                x: self.px(x + dx),
+                y: self.px(y + dy),
+            };
         }
-        let pad = ([1.0, 2.0, 2.0, 0.5, 0.15][index] as f64).max((high - low) * 0.12);
-        let (low, high) = (low - pad, high + pad);
-        let mut prev = None;
+        unsafe {
+            SelectObject(self.dc, GetStockObject(DC_BRUSH));
+            SelectObject(self.dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(self.dc, color);
+            Polygon(self.dc, vertices.as_ptr(), points.len() as i32);
+        }
+    }
+
+    pub fn ellipse(&self, b: Bounds, color: u32) {
+        unsafe {
+            SelectObject(self.dc, GetStockObject(DC_BRUSH));
+            SelectObject(self.dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(self.dc, color);
+            Ellipse(
+                self.dc,
+                self.px(b.x),
+                self.px(b.y),
+                self.px(b.x + b.w),
+                self.px(b.y + b.h),
+            );
+        }
+    }
+
+    pub fn stroke(&self, x: i32, y: i32, points: &[(i32, i32)], color: u32) {
+        let mut vertices = [POINT::default(); 32];
+        assert!(points.len() <= vertices.len());
+        for (point, &(dx, dy)) in vertices.iter_mut().zip(points) {
+            *point = POINT {
+                x: self.px(x + dx),
+                y: self.px(y + dy),
+            };
+        }
         unsafe {
             SelectObject(self.dc, GetStockObject(DC_PEN));
             SetDCPenColor(self.dc, color);
-            for (t, v) in &self.chart.points {
-                let Some(n) = v[index] else {
-                    prev = None;
-                    continue;
-                };
-                let at = POINT {
-                    x: self.px(x + w - (now.saturating_sub(*t) as i32 * w / WINDOW as i32)),
-                    y: self.px(y + h - ((n - low) / (high - low) * h as f64).round() as i32),
-                };
-                match prev {
-                    Some(last) if t.saturating_sub(last) <= 12 => {
-                        LineTo(self.dc, at.x, at.y);
+            Polyline(self.dc, vertices.as_ptr(), points.len() as i32);
+        }
+    }
+
+    /// Upload a packed, bottom-up 24-bit BMP into an artwork cache surface.
+    pub fn draw_bmp24(&self, b: Bounds, side: i32, bmp: &[u8]) {
+        // These square, four-pixel-aligned assets have a 14-byte file header
+        // and a 40-byte BITMAPINFOHEADER, with no palette or row padding.
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: side,
+                biPlanes: 1,
+                biBitCount: 24,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pixels = &bmp[54..];
+        assert_eq!(pixels.len(), (side * side * 3) as usize);
+        unsafe {
+            let saved = SaveDC(self.dc);
+            SetStretchBltMode(self.dc, HALFTONE);
+            SetBrushOrgEx(self.dc, 0, 0, null_mut());
+            StretchDIBits(
+                self.dc,
+                self.px(b.x),
+                self.px(b.y),
+                self.px(b.w),
+                self.px(b.h),
+                0,
+                0,
+                side,
+                side,
+                pixels.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            RestoreDC(self.dc, saved);
+        }
+    }
+
+    pub fn clear_artwork(&mut self) {
+        self.artwork.clear();
+    }
+
+    pub fn artwork(
+        &mut self,
+        b: Bounds,
+        tag: u64,
+        supersample: bool,
+        draw: impl FnOnce(&mut Self, Bounds),
+    ) {
+        let (w, h) = (self.px(b.w), self.px(b.h));
+        let key = (tag, w, h);
+        let scale = if supersample { 2 } else { 1 };
+        if !self.artwork.contains_key(&key) {
+            let Some(surface) = (unsafe {
+                let dc = CreateCompatibleDC(self.dc);
+                let bitmap = CreateCompatibleBitmap(self.dc, w * scale, h * scale);
+                if dc.is_null() || bitmap.is_null() {
+                    if !dc.is_null() {
+                        DeleteDC(dc);
                     }
-                    _ => {
-                        SetPixelV(self.dc, at.x, at.y, color);
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap);
                     }
+                    None
+                } else {
+                    Some(Artwork {
+                        dc,
+                        bitmap,
+                        original: SelectObject(dc, bitmap),
+                    })
                 }
-                MoveToEx(self.dc, at.x, at.y, null_mut());
-                prev = Some(*t);
+            }) else {
+                draw(self, b);
+                return;
+            };
+            let output = std::mem::replace(&mut self.dc, surface.dc);
+            self.dpi *= scale;
+            unsafe {
+                SetBkMode(self.dc, TRANSPARENT as i32);
+            }
+            draw(self, Bounds::new(0, 0, b.w, b.h));
+            self.dpi /= scale;
+            self.dc = output;
+            if self.artwork.len() >= 12 {
+                self.artwork.clear();
+            }
+            self.artwork.insert(key, surface);
+        }
+        let source = self.artwork[&key].dc;
+        unsafe {
+            if supersample {
+                let saved = SaveDC(self.dc);
+                SetStretchBltMode(self.dc, HALFTONE);
+                SetBrushOrgEx(self.dc, 0, 0, null_mut());
+                StretchBlt(
+                    self.dc,
+                    self.px(b.x),
+                    self.px(b.y),
+                    w,
+                    h,
+                    source,
+                    0,
+                    0,
+                    w * scale,
+                    h * scale,
+                    SRCCOPY,
+                );
+                RestoreDC(self.dc, saved);
+            } else {
+                BitBlt(
+                    self.dc,
+                    self.px(b.x),
+                    self.px(b.y),
+                    w,
+                    h,
+                    source,
+                    0,
+                    0,
+                    SRCCOPY,
+                );
             }
         }
     }
 
-    pub fn paint(&mut self, to: HDC, size: (i32, i32), p: &Palette, s: &Snapshot, detail: bool) {
-        if size.0 <= 0 || size.1 <= 0 || !self.buffer(to, size) {
+    pub fn glyph(&mut self, b: Bounds, state: TrayState, colors: IconColors) {
+        let size = self.px(b.w).max(self.px(b.h)) as u32;
+        let icon = self.glyphs.get(self.skin, state, size, colors);
+        unsafe {
+            DrawIconEx(
+                self.dc,
+                self.px(b.x),
+                self.px(b.y),
+                icon,
+                self.px(b.w),
+                self.px(b.h),
+                0,
+                null_mut(),
+                DI_NORMAL,
+            );
+        }
+    }
+
+    pub fn meter(&self, b: Bounds, p: &Palette, m: &Reading, radius: i32) {
+        self.block(b.x, b.y, b.w, b.h, p.line, radius);
+        if let Some(n) = m.fraction() {
+            let fill = (b.w as f64 * n.clamp(0., 1.)).round() as i32;
+            if fill > 0 {
+                self.block(b.x, b.y, fill, b.h, m.tint(p), radius);
+            }
+        }
+    }
+
+    pub fn value(&mut self, b: Bounds, p: &Palette, m: &Reading, font: usize, right: bool) {
+        if let Some(n) = m.value {
+            self.formatted(
+                b.x,
+                b.y,
+                b.w,
+                b.h,
+                font,
+                p.fg,
+                format_args!("{:.*}{}", m.digits(), n, m.unit),
+                right,
+            );
+        } else {
+            self.label(b.x, b.y, b.w, b.h, font, p.sub, "—", right);
+        }
+    }
+
+    /// Fluent tiles set the numeric value and its smaller unit on a shared baseline.
+    pub fn display_value(&mut self, b: Bounds, p: &Palette, reading: &Reading) {
+        let Some(value) = reading.value else {
+            self.value(b, p, reading, 5, false);
+            return;
+        };
+        let mut number = std::mem::take(&mut self.scratch);
+        number.clear();
+        let _ = write!(number, "{:.*}", reading.digits(), value);
+        let unit = reading.unit.trim_start();
+        let unit_width = self.text_width(2, unit);
+        let number_width = self.text_width(5, &number);
+        let gap = self.px(3);
+        if number_width + gap + unit_width > self.px(b.w) {
+            self.scratch = number;
+            self.value(b, p, reading, 2, false);
             return;
         }
-        let w = self.logical(size.0);
-        let h = self.logical(size.1);
+        let clip = RECT {
+            left: self.px(b.x),
+            top: self.px(b.y),
+            right: self.px(b.x + b.w),
+            bottom: self.px(b.y + b.h),
+        };
+        unsafe {
+            SelectObject(self.dc, self.fonts[5]);
+            let mut metrics = TEXTMETRICW::default();
+            GetTextMetricsW(self.dc, &mut metrics);
+            let baseline =
+                clip.top + (clip.bottom - clip.top - metrics.tmHeight) / 2 + metrics.tmAscent;
+            let previous = SetTextAlign(self.dc, TA_LEFT | TA_BASELINE);
+            SetTextColor(self.dc, p.fg);
+            for (font, x, text) in [
+                (5, clip.left, number.as_str()),
+                (2, clip.left + number_width + gap, unit),
+            ] {
+                self.utf.clear();
+                self.utf.extend(text.encode_utf16());
+                SelectObject(self.dc, self.fonts[font]);
+                ExtTextOutW(
+                    self.dc,
+                    x,
+                    baseline,
+                    ETO_CLIPPED,
+                    &clip,
+                    self.utf.as_ptr(),
+                    self.utf.len() as u32,
+                    std::ptr::null(),
+                );
+            }
+            SetTextAlign(self.dc, previous);
+        }
+        self.scratch = number;
+    }
+
+    pub fn limit(&mut self, b: Bounds, p: &Palette, m: &Reading, right: bool) {
+        if let Some(limit) = m.limit {
+            let label = if m.lower_limit { "Floor" } else { "Limit" };
+            self.formatted(
+                b.x,
+                b.y,
+                b.w,
+                b.h,
+                4,
+                p.sub,
+                format_args!("{label} {:.*}{}", m.digits(), limit, m.unit),
+                right,
+            );
+        }
+    }
+
+    pub fn ledger(
+        &mut self,
+        b: Bounds,
+        p: &Palette,
+        entries: &[Reading],
+        height: i32,
+        radius: i32,
+    ) {
+        for (idx, m) in entries.iter().enumerate() {
+            let y = b.y + idx as i32 * height;
+            self.block(b.x, y, b.w, 1, p.line, 0);
+            self.label(b.x + 2, y + 1, b.w / 3, height - 4, 1, p.fg, m.label, false);
+            self.meter(
+                Bounds::new(b.x + b.w / 3, y + height / 2 - 3, b.w / 3 - 12, 5),
+                p,
+                m,
+                radius,
+            );
+            self.value(
+                Bounds::new(b.x + b.w * 2 / 3 - 4, y + 1, b.w / 3 + 2, height - 4),
+                p,
+                m,
+                1,
+                true,
+            );
+        }
+        self.block(b.x, b.y + entries.len() as i32 * height, b.w, 1, p.line, 0);
+    }
+
+    fn begin(&mut self, to: HDC, size: (i32, i32), p: &Palette) -> Option<(i32, i32, i32)> {
+        if size.0 <= 0 || size.1 <= 0 || !self.buffer(to, size) {
+            return None;
+        }
+        let (w, h) = (self.logical(size.0), self.logical(size.1));
         let saved = unsafe { SaveDC(self.dc) };
         unsafe {
             SetBkMode(self.dc, TRANSPARENT as i32);
         }
         self.block(0, 0, w + 2, h + 2, p.bg, 0);
-        self.label(22, 10, w - 230, 30, 2, p.fg, "LotusPulse", false);
-        self.label(
-            w - 246,
-            10,
-            224,
-            30,
-            4,
-            p.sub,
-            s.reading
-                .gpu
-                .as_ref()
-                .and_then(|g| g.name.as_deref())
-                .unwrap_or("Hardware monitor"),
-            true,
-        );
-        if !detail {
-            let state = health(s);
-            let (label, description, color) = match state {
-                TrayState::Ready => (
-                    "Calm",
-                    "Headroom is available for another workload.",
-                    p.accent,
-                ),
-                TrayState::Busy => (
-                    "Busy",
-                    "Resources are in use. Check active budgets before starting work.",
-                    p.warm,
-                ),
-                TrayState::Hot => (
-                    "Hot",
-                    "GPU temperature has reached the heat threshold.",
-                    p.hot,
-                ),
-                TrayState::Pressure => (
-                    "Memory pressure",
-                    if s.pressure
-                        .contains(&lotuspulse_core::history::Cause::CommitPressure)
-                    {
-                        "Committed memory has reached its budget limit."
-                    } else {
-                        "Available memory has reached a configured limit."
-                    },
-                    p.hot,
-                ),
-                TrayState::Warning => (
-                    "Low disk space",
-                    "Free space on the system volume is below its limit.",
-                    p.warm,
-                ),
-                TrayState::Unknown => (
-                    "Awaiting sensors",
-                    s.notice
-                        .as_deref()
-                        .unwrap_or("Waiting for current hardware readings."),
-                    p.sub,
-                ),
-            };
-            self.block(18, 48, w - 36, 75, p.card, 14);
-            self.block(18, 62, 3, 45, color, 3);
-            self.label(34, 54, w - 68, 34, 3, color, label, false);
-            self.label(34, 87, w - 68, 25, 1, p.fg, description, false);
-            self.label(22, 134, w - 200, 24, 2, p.fg, "Live sensors", false);
-            self.label(w - 186, 134, 164, 24, 4, p.sub, "Last 3 minutes", true);
-            let latest = self.chart.points.back().map(|p| p.1).unwrap_or_default();
-            let row = ((h - 373) / 5).clamp(30, 53);
-            self.block(18, 166, w - 36, row * 5, p.card, 14);
-            for i in 0..5 {
-                let y = 166 + row * i as i32;
-                let color = match i {
-                    0 | 1 => p.warm,
-                    3 if state == TrayState::Pressure => p.hot,
-                    _ => p.accent,
-                };
-                self.label(32, y, 126, row, 1, p.fg, LABELS[i], false);
-                self.spark(i, 164, y + 10, (w - 310).max(25), row - 22, color, p.line);
-                if let Some(n) = latest[i] {
-                    self.formatted(
-                        w - 136,
-                        y,
-                        101,
-                        row,
-                        2,
-                        p.fg,
-                        format_args!("{:.*}{}", usize::from(i == 4), n, UNITS[i]),
-                        true,
-                    );
-                } else {
-                    self.label(w - 136, y, 101, row, 2, p.sub, "—", true);
-                }
-                if i < 4 {
-                    self.block(32, y + row - 1, w - 64, 1, p.line, 0);
-                }
-            }
-            let y = 178 + row * 5;
-            self.label(22, y, 150, 24, 2, p.fg, "Workloads", false);
-            self.label(
-                w - 250,
-                y,
-                228,
-                24,
-                4,
-                p.sub,
-                match &s.keep_awake {
-                    Some(k) if k.error.is_some() => "Keep awake unavailable",
-                    Some(k) if k.active => "Keep awake on",
-                    Some(_) => "Keep awake idle",
-                    None => "Keep awake pending",
-                },
-                true,
-            );
-            let col = (w - 46) / 2;
-            self.block(18, y + 32, col, 68, p.card, 12);
-            self.block(28 + col, y + 32, col, 68, p.card, 12);
-            self.formatted(
-                30,
-                y + 37,
-                col - 24,
-                24,
-                2,
-                p.fg,
-                format_args!("{} budget holds", s.holders.len()),
-                false,
-            );
-            self.label(
-                30,
-                y + 62,
-                col - 24,
-                25,
-                4,
-                p.sub,
-                s.holders
-                    .first()
-                    .map(|h| h.agent.as_str())
-                    .unwrap_or("No active reservations"),
-                false,
-            );
-            self.formatted(
-                40 + col,
-                y + 37,
-                col - 24,
-                24,
-                2,
-                p.fg,
-                format_args!("{} model signals", s.models.len()),
-                false,
-            );
-            if let Some(model) = s.models.first() {
-                if let Some(gb) = model.vram_gb {
-                    self.formatted(
-                        40 + col,
-                        y + 62,
-                        col - 24,
-                        25,
-                        4,
-                        p.sub,
-                        format_args!("{} · {gb:.1} GiB", model.name),
-                        false,
-                    );
-                } else {
-                    self.label(40 + col, y + 62, col - 24, 25, 4, p.sub, &model.name, false);
-                }
-            } else {
-                self.label(
-                    40 + col,
-                    y + 62,
-                    col - 24,
-                    25,
-                    4,
-                    p.sub,
-                    "None detected",
-                    false,
-                );
-            }
-            if y + 128 <= h - 46 {
-                let cpu = &s.reading;
-                if let Some(t) = cpu.cpu_temp_c {
-                    self.formatted(
-                        22,
-                        y + 108,
-                        w - 44,
-                        22,
-                        4,
-                        p.sub,
-                        format_args!("CPU package   {t:.1} °C"),
-                        false,
-                    );
-                } else {
-                    self.formatted(
-                        22,
-                        y + 108,
-                        w - 44,
-                        22,
-                        4,
-                        p.sub,
-                        format_args!(
-                            "CPU proxy   {}   ·   {}",
-                            cpu.cpu_stress.as_deref().unwrap_or("Pending"),
-                            cpu.power_plan
-                                .as_deref()
-                                .unwrap_or("Power plan unavailable")
-                        ),
-                        false,
-                    );
-                }
-            }
+        if let Some(background) = self.skin.background {
+            background(self, Bounds::new(0, 0, w + 2, h + 2), p);
         }
-        self.block(0, h - 46, w, 46, p.card, 0);
-        self.block(0, h - 46, w, 1, p.line, 0);
-        for (i, title) in ["Overview", "Details", "Settings…"].iter().enumerate() {
-            let col = w / 3;
-            let active = (i == 0 && !detail) || (i == 1 && detail);
-            if active {
-                self.block(i as i32 * col + 8, h - 39, col - 16, 32, p.tint, 10);
-            }
-            self.label(
-                i as i32 * col + 20,
-                h - 39,
-                col - 40,
-                32,
-                if active { 0 } else { 1 },
-                if active { p.accent } else { p.fg },
-                title,
-                false,
-            );
-        }
+        Some((w, h, saved))
+    }
+
+    fn end(&self, to: HDC, size: (i32, i32), saved: i32) {
         unsafe {
             BitBlt(to, 0, 0, size.0, size.1, self.dc, 0, 0, SRCCOPY);
             RestoreDC(self.dc, saved);
         }
     }
-}
-impl Drop for Renderer {
-    fn drop(&mut self) {
+
+    pub fn paint(
+        &mut self,
+        to: HDC,
+        size: (i32, i32),
+        p: &Palette,
+        snapshot: &Snapshot,
+        config: &Config,
+    ) {
+        let Some((w, h, saved)) = self.begin(to, size, p) else {
+            return;
+        };
+        let o = Overview::new(snapshot, config);
+        let fluent = config.skin() == lotuspulse_core::SkinId::FluentSovereign;
+        let inner = if fluent {
+            Bounds::new(4, 5, w - 8, h - 51)
+        } else {
+            Bounds::new(16, 10, w - 32, h - 56)
+        };
+        if !fluent && self.skin.background.is_none() {
+            self.block(
+                inner.x,
+                inner.y,
+                inner.w,
+                inner.h,
+                p.card,
+                self.skin.row.radius,
+            );
+        }
+        (self.skin.hero)(
+            self,
+            Bounds::new(inner.x + 8, inner.y + 5, inner.w - 16, 129),
+            p,
+            &o,
+        );
+        let mut readings = Bounds::new(inner.x + 8, inner.y + 142, inner.w - 16, 277);
+        if fluent || config.skin() == lotuspulse_core::SkinId::LotusInInk {
+            readings.h = inner.y + inner.h - 8 - readings.y;
+            (self.skin.readings)(self, readings, p, &o);
+        } else {
+            (self.skin.readings)(self, readings, p, &o);
+            self.status_columns(inner, (h - 100).max(421), p, &o);
+        }
+        self.navigation(w, h, p, Panel::Overview);
+        self.end(to, size, saved);
+    }
+
+    fn status_columns(&mut self, inner: Bounds, y: i32, p: &Palette, o: &Overview<'_>) {
+        let cols = (inner.w - 16) / 2;
+        self.label(inner.x + 8, y, cols, 23, 4, p.sub, "Keep awake", false);
+        self.label(
+            inner.x + 8,
+            y + 21,
+            cols,
+            23,
+            0,
+            p.fg,
+            o.keep_awake_label(),
+            false,
+        );
+        self.label(
+            inner.x + 8 + cols,
+            y,
+            cols,
+            23,
+            4,
+            p.sub,
+            "Resource holds",
+            true,
+        );
+        self.formatted(
+            inner.x + 8 + cols,
+            y + 21,
+            cols,
+            23,
+            0,
+            p.fg,
+            format_args!("{}", o.snapshot.holders.len()),
+            true,
+        );
+    }
+
+    pub fn paint_list(
+        &mut self,
+        to: HDC,
+        size: (i32, i32),
+        p: &Palette,
+        list: &List,
+        panel: Panel,
+    ) {
+        let Some((w, h, saved)) = self.begin(to, size, p) else {
+            return;
+        };
+        let rows = self.skin.row;
+        let page = Bounds::new(16, 5, w - 36, h - 51);
+        self.block(page.x, page.y, page.w, page.h, p.card, 0);
+        self.label(
+            22,
+            0,
+            w - 44,
+            50,
+            6,
+            p.fg,
+            match panel {
+                Panel::Connect => "Connect your AI apps",
+                Panel::Appearance => "Appearance",
+                _ => "Details",
+            },
+            false,
+        );
+        if let Some(header) = self.skin.list_header {
+            header(self, Bounds::new(22, 4, w - 48, TOP - 8), p);
+        }
+        let clip = unsafe { SaveDC(self.dc) };
+        unsafe { IntersectClipRect(self.dc, 0, self.px(TOP), size.0, self.px(h - FOOTER)) };
+        let mut y = TOP - list.scroll;
+        for line in &list.lines {
+            let height = line.height();
+            if y + height > TOP && y < h - FOOTER {
+                let accent = match line.tone {
+                    Tone::Normal => p.fg,
+                    Tone::Muted => p.sub,
+                    Tone::Good => p.accent,
+                    Tone::Warning => p.warm,
+                    Tone::Error => p.hot,
+                };
+                if line.section {
+                    self.label(22, y + 2, w - 44, height, 0, p.sub, &line.title, false);
+                } else {
+                    if rows.border {
+                        self.block(16, y + 1, w - 36, height - 3, p.line, rows.radius);
+                        self.block(17, y + 2, w - 38, height - 5, p.card, rows.radius);
+                    } else {
+                        self.block(22, y + height - 1, w - 48, 1, p.line, 0);
+                    }
+                    let x = if let Some(glyph) = line.glyph {
+                        self.block(
+                            26,
+                            y + 9,
+                            29,
+                            29,
+                            p.tint,
+                            if rows.sockets { 28 } else { rows.radius },
+                        );
+                        self.text(Bounds::new(26, y + 9, 29, 29), 0, accent, glyph, DT_CENTER);
+                        69
+                    } else {
+                        28
+                    };
+                    let left_width = w
+                        - x
+                        - 38
+                        - if line.button.is_some() {
+                            BUTTON_WIDTH + 6
+                        } else {
+                            0
+                        };
+                    if line.detail.is_empty() {
+                        self.label(x, y, left_width, height, 1, accent, &line.title, false);
+                    } else if rows.columns && line.button.is_none() && panel != Panel::Appearance {
+                        let title_width = left_width / 3;
+                        self.label(x, y, title_width, height, 1, p.fg, &line.title, false);
+                        self.label(
+                            x + title_width + 5,
+                            y,
+                            left_width - title_width - 5,
+                            height,
+                            4,
+                            accent,
+                            &line.detail,
+                            true,
+                        );
+                    } else {
+                        self.label(x, y + 3, left_width, 22, 2, p.fg, &line.title, false);
+                        self.label(x, y + 24, left_width, 21, 4, accent, &line.detail, false);
+                    }
+                    if let Some(button) = &line.button {
+                        let x = w - BUTTON_WIDTH - 30;
+                        let focused = list.focused.as_ref() == Some(&button.action);
+                        let hovered = list.hover.as_ref() == Some(&button.action);
+                        let pressed = list.pressed.as_ref() == Some(&button.action);
+                        let rank = match button.action {
+                            Action::ConnectAll | Action::Done => Rank::Primary,
+                            Action::Release(_)
+                            | Action::Unload(_)
+                            | Action::Change(_, crate::connect::Change::Remove) => Rank::Link,
+                            _ => Rank::Neutral,
+                        };
+                        self.key(
+                            Bounds::new(x, y + 7, BUTTON_WIDTH, height - 14),
+                            p,
+                            rank,
+                            button.caption,
+                            (focused, hovered, pressed),
+                        );
+                    }
+                }
+            }
+            y += height;
+        }
+        let range = list.max_scroll(h);
+        if range > 0 {
+            let available = h - TOP - FOOTER;
+            let thumb = (available * available / (range + available)).max(22);
+            self.block(w - 12, TOP, 4, available, p.card, 4);
+            self.block(
+                w - 12,
+                TOP + (available - thumb) * list.scroll.min(range) / range,
+                4,
+                thumb,
+                p.line,
+                4,
+            );
+        }
+        unsafe { RestoreDC(self.dc, clip) };
+        if let Some(hint) = list.hint() {
+            self.block(16, h - FOOTER, w - 36, 30, p.tint, 7);
+            self.label(24, h - FOOTER, w - 48, 30, 4, p.fg, hint, false);
+        } else if let Some((ok, message)) = &list.feedback {
+            self.formatted(
+                20,
+                h - FOOTER,
+                w - 42,
+                30,
+                4,
+                if *ok { p.accent } else { p.hot },
+                format_args!("{}  {message}", if *ok { "✓" } else { "!" }),
+                false,
+            );
+        }
+        self.navigation(w, h, p, panel);
+        self.end(to, size, saved);
+    }
+
+    fn key(
+        &mut self,
+        b: Bounds,
+        p: &Palette,
+        rank: Rank,
+        title: &str,
+        (focused, hovered, pressed): (bool, bool, bool),
+    ) {
+        let key = self.skin.keys;
+        let fill = match (pressed, hovered, rank) {
+            (true, _, _) => p.button_pressed,
+            (false, true, _) => p.button_hover,
+            (_, _, Rank::Primary) if key.active_fill => p.accent,
+            _ => p.tint,
+        };
+        let text =
+            if (p.contrast && pressed) || (fill == p.accent && key.active_fill && !p.contrast) {
+                p.selected_text
+            } else {
+                p.fg
+            };
+        if focused || !matches!(rank, Rank::Link) || hovered || pressed {
+            self.block(
+                b.x,
+                b.y,
+                b.w,
+                b.h,
+                if focused { p.accent } else { p.line },
+                key.radius,
+            );
+            let inside = b.inset(if focused { 2 } else { 1 });
+            self.block(inside.x, inside.y, inside.w, inside.h, fill, key.radius);
+            if key.bevel && !p.contrast {
+                self.block(inside.x + 3, inside.y, inside.w - 6, 1, p.sub, 0);
+            }
+        }
+        self.text(b.inset(3), 0, text, title, DT_CENTER);
+    }
+
+    fn navigation(&mut self, w: i32, h: i32, p: &Palette, panel: Panel) {
+        self.block(0, h - 46, w, 46, p.card, 0);
+        self.block(0, h - 46, w, 1, p.line, 0);
+        for (i, (page, title)) in Panel::NAVIGATION.into_iter().enumerate() {
+            let count = Panel::NAVIGATION.len() as i32;
+            let left = i as i32 * w / count;
+            let right = (i as i32 + 1) * w / count;
+            let b = Bounds::new(left + 8, h - 39, right - left - 16, 31);
+            let active = panel == page;
+            if active {
+                self.block(b.x, b.y, b.w, b.h, p.tint, self.skin.keys.radius);
+                self.block(b.x + b.w / 3, b.y + b.h - 2, b.w / 3, 2, p.accent, 0);
+            }
+            self.text(b, if active { 0 } else { 1 }, p.fg, title, DT_CENTER);
+        }
+    }
+
+    pub fn release_buffer(&mut self) {
         unsafe {
             if !self.dc.is_null() {
-                SelectObject(self.dc, self.original);
+                if !self.original.is_null() {
+                    SelectObject(self.dc, self.original);
+                }
                 DeleteDC(self.dc);
             }
             if !self.bitmap.is_null() {
                 DeleteObject(self.bitmap);
             }
+        }
+        self.dc = null_mut();
+        self.bitmap = null_mut();
+        self.original = null_mut();
+        self.size = (0, 0);
+        self.clear_artwork();
+    }
+}
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.release_buffer();
+        unsafe {
             for f in self.fonts {
                 if !f.is_null() {
                     DeleteObject(f);
@@ -557,24 +1096,12 @@ impl Drop for Renderer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn chart_keeps_three_minutes_and_replaces_duplicate_seconds() {
-        let mut chart = Chart::default();
-        let mut snapshot = Snapshot::default();
-        for t in 1..=240 {
-            snapshot.reading.sampled_at = t;
-            chart.record(&snapshot);
-        }
-        assert_eq!(chart.points.front().unwrap().0, 60);
-        snapshot.reading.cpu_pct = Some(33.0);
-        chart.record(&snapshot);
-        assert_eq!(chart.points.len(), 181);
-        assert_eq!(chart.points.back().unwrap().1[2], Some(33.0));
-        snapshot.reading.sampled_at = 5;
-        chart.record(&snapshot);
-        assert_eq!(chart.points.len(), 1);
-    }
+#[derive(Clone, Copy)]
+enum Rank {
+    Primary,
+    Neutral,
+    Link,
 }
+
+#[cfg(test)]
+mod tests;

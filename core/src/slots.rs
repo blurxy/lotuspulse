@@ -17,7 +17,7 @@ use windows_sys::Win32::{
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Limits {
     pub vram_pct: f64,
     pub commit_pct: f64,
@@ -269,6 +269,9 @@ impl Store {
             .fold(request.budget, |total, hold| total.plus(hold.budget));
         let reasons = reasons(limits, reading, reserved);
         if !reasons.is_empty() {
+            if let Some(data) = self.directory.parent() {
+                let _ = crate::notifications::Refusal::record(data, agent, &reasons[0]);
+            }
             return Ok(Claim::Busy {
                 reasons,
                 holders: holds,
