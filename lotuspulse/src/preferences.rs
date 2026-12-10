@@ -1,4 +1,4 @@
-use lotuspulse_core::{Result, Theme, wide};
+use lotuspulse_core::{Config, Result, Theme, wide};
 use std::{io, path::Path, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
@@ -70,6 +70,16 @@ pub fn login_enabled() -> Result<bool> {
     }
 }
 
+/// An already-running tray may be shown after another writer replaced the sidecar.
+pub fn refresh_appearance(data: &Path, current: &mut Config) -> Result<bool> {
+    let saved = Config::read(data)?;
+    let changed = (current.skin(), current.mode()) != (saved.skin(), saved.mode());
+    current.skin = saved.skin;
+    current.mode = saved.mode;
+    current.theme = saved.theme;
+    Ok(changed)
+}
+
 pub fn dark(theme: Theme) -> bool {
     match theme {
         Theme::Dark => true,
@@ -101,6 +111,25 @@ fn system_dark(setting: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn running_tray_reloads_a_replaced_skin_and_preserves_last_good_on_error() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("appearance.json");
+        std::fs::write(&path, r#"{"skin":"fluent-sovereign","mode":"light"}"#).unwrap();
+        let mut current = Config::read(data.path()).unwrap();
+        std::fs::write(&path, r#"{"skin":"needle-and-lamp","mode":"dark"}"#).unwrap();
+        assert!(refresh_appearance(data.path(), &mut current).unwrap());
+        assert_eq!(current.skin(), lotuspulse_core::SkinId::NeedleAndLamp);
+        assert_eq!(current.mode(), Theme::Dark);
+        assert!(!refresh_appearance(data.path(), &mut current).unwrap());
+        std::fs::write(&path, "{").unwrap();
+        assert!(refresh_appearance(data.path(), &mut current).is_err());
+        assert_eq!(current.skin(), lotuspulse_core::SkinId::NeedleAndLamp);
+        std::fs::remove_file(path).unwrap();
+        assert!(refresh_appearance(data.path(), &mut current).unwrap());
+        assert_eq!(current.skin(), lotuspulse_core::SkinId::LotusInInk);
+    }
+
     #[test]
     fn startup_quotes_the_installed_binary_and_preserves_spaces() {
         let cmd = login_command(Path::new(

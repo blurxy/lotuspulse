@@ -84,7 +84,7 @@ impl Panel {
         (Self::Overview, "Overview"),
         (Self::Details, "Details"),
         (Self::Connect, "Connect"),
-        (Self::Appearance, "Settings…"),
+        (Self::Appearance, "Settings"),
     ];
 
     fn monitor(self) -> Option<bool> {
@@ -186,7 +186,7 @@ unsafe fn run() -> Result<()> {
             666 * system_dpi / 96
         };
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            0,
             class.as_ptr(),
             wide("LotusPulse").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -229,6 +229,7 @@ unsafe fn run() -> Result<()> {
                 palette.contrast.then_some(palette),
             ),
         );
+        let [small, large] = window_icons(&mut icons, config.skin(), dpi, &palette, taskbar);
         STATE.with(|state| {
             *state.borrow_mut() = Some(Ui {
                 monitor,
@@ -255,6 +256,8 @@ unsafe fn run() -> Result<()> {
                 alerts: Alerts::default(),
             })
         });
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, large as isize);
         if !tray_icon(hwnd, icon, TrayState::Unknown.label(), NIM_ADD) {
             DestroyWindow(hwnd);
             return Err("Windows notification area did not accept the tray icon".into());
@@ -324,8 +327,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 let m = &mut *(l as *mut MINMAXINFO);
                 let d = GetDpiForWindow(hwnd).max(96) as i32;
                 m.ptMinTrackSize = POINT {
-                    x: 480 * d / 96,
-                    y: 570 * d / 96,
+                    x: 396 * d / 96,
+                    y: 330 * d / 96,
                 };
                 return 0;
             }
@@ -358,7 +361,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                             Panel::Overview => page(hwnd, false),
                             Panel::Details => page(hwnd, true),
                             Panel::Connect => show_connect(hwnd, None),
-                            Panel::Appearance => settings(hwnd),
+                            Panel::Appearance => show_appearance(hwnd),
                         }
                     }
                 }
@@ -499,6 +502,24 @@ unsafe fn popup(hwnd: HWND) {
 unsafe fn refresh(hwnd: HWND) {
     unsafe {
         let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
+        if visible {
+            let changed = STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let Some(ui) = state.as_mut() else {
+                    return false;
+                };
+                if !preferences::refresh_appearance(&ui.data, &mut ui.config).unwrap_or(false) {
+                    return false;
+                }
+                if ui.panel == Panel::Appearance {
+                    ui.list.lines = panels::appearance(&ui.config);
+                }
+                true
+            });
+            if changed {
+                apply_theme(hwnd);
+            }
+        }
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             let Some(ui) = state.as_mut() else {
@@ -638,6 +659,31 @@ unsafe fn paint(hwnd: HWND, dc: HDC) {
     }
 }
 
+fn window_icons(
+    icons: &mut Icons,
+    id: SkinId,
+    dpi: i32,
+    p: &Palette,
+    taskbar: Taskbar,
+) -> [HICON; 2] {
+    let skin = skins::get(id);
+    // Ink's three-petal lotus is also its held-slot silhouette. Its ready ring belongs to telemetry.
+    let mark = if id == SkinId::LotusInInk {
+        TrayState::Held
+    } else {
+        TrayState::Ready
+    };
+    let size = (16 * dpi / 96) as u32;
+    let caption = icons.get(skin, mark, size, tray::IconColors(p.fg, p.bg, p.fg));
+    let shell = icons.get(
+        skin,
+        mark,
+        2 * size,
+        taskbar.colors(skin, mark, p.contrast.then_some(*p)),
+    );
+    [caption, shell]
+}
+
 unsafe fn title_theme(hwnd: HWND, dark: bool, palette: &Palette) {
     let system_default = 0xffffffff;
     let colors = if palette.contrast {
@@ -681,10 +727,16 @@ unsafe fn apply_theme(hwnd: HWND) {
         ui.renderer.appearance(dpi, skin);
         ui.taskbar = Taskbar::current();
         update_tray(hwnd, ui, NIM_MODIFY);
-        Some((ui.dark, ui.palette))
+        Some((
+            ui.dark,
+            ui.palette,
+            window_icons(&mut ui.icons, ui.config.skin(), dpi, &palette, ui.taskbar),
+        ))
     });
-    if let Some((dark, palette)) = appearance {
+    if let Some((dark, palette, [small, large])) = appearance {
         unsafe {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, large as isize);
             title_theme(hwnd, dark, &palette);
             InvalidateRect(hwnd, null(), 0);
         }

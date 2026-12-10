@@ -20,6 +20,7 @@ pub enum Action {
     Storage,
     DataFolder,
     Done,
+    Settings,
     Skin(lotuspulse_core::SkinId),
     Mode(lotuspulse_core::Theme),
 }
@@ -130,6 +131,17 @@ pub fn appearance(config: &lotuspulse_core::Config) -> Vec<Line> {
             Action::Mode(mode),
         ));
     }
+    lines.push(
+        Line::new(
+            "Monitoring and startup",
+            "Sampling, thresholds, notifications and login.",
+        )
+        .button(
+            "Configure…",
+            "Open monitoring and startup settings.",
+            Action::Settings,
+        ),
+    );
     lines
 }
 
@@ -425,7 +437,9 @@ pub struct List {
 
 pub const TOP: i32 = 51;
 pub const FOOTER: i32 = 78;
-pub const BUTTON_WIDTH: i32 = 126;
+pub fn button_width(width: i32) -> i32 {
+    if width < 480 { 94 } else { 126 }
+}
 
 impl List {
     pub fn max_scroll(&self, height: i32) -> i32 {
@@ -433,7 +447,10 @@ impl List {
     }
 
     pub fn button_at(&self, x: i32, y: i32, width: i32, height: i32) -> Option<&Button> {
-        if x < width - BUTTON_WIDTH - 30 || x > width - 30 || !(TOP..height - FOOTER).contains(&y) {
+        if x < width - button_width(width) - 30
+            || x > width - 30
+            || !(TOP..height - FOOTER).contains(&y)
+        {
             return None;
         }
         let mut top = TOP - self.scroll;

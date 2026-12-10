@@ -3,6 +3,20 @@ use lotuspulse_core::SkinId;
 use std::path::PathBuf;
 
 #[test]
+fn all_overviews_use_spare_space_outside_the_instruments() {
+    for (skin, _) in crate::skins::AVAILABLE {
+        let tall = overview_bounds(640, 1316, *skin);
+        let full = overview_bounds(2557, 1316, *skin);
+        let quarter = overview_bounds(640, 302, *skin);
+        assert_eq!(tall.h, full.h);
+        assert!(tall.h <= 600);
+        assert_eq!(full.w, 800);
+        assert!((full.x - (2557 - full.x - full.w)).abs() <= 1);
+        assert_eq!(quarter.y + quarter.h, 302 - 46);
+    }
+}
+
+#[test]
 fn ink_overview_reuses_the_bitmap_and_skips_it_in_high_contrast() {
     let capture = std::env::var_os("LOTUSPULSE_INK_CAPTURE").map(PathBuf::from);
     let sample = capture.as_ref().map_or_else(Snapshot::default, |dir| {
@@ -119,7 +133,7 @@ fn gdi_resolves_every_skin_font() {
 }
 
 #[test]
-fn fluent_grid_fills_the_client_at_each_dpi_including_high_contrast() {
+fn fluent_grid_fits_and_stops_growing_at_each_dpi_including_high_contrast() {
     let capture = std::env::var_os("LOTUSPULSE_FLUENT_CAPTURE").map(PathBuf::from);
     let sample = capture.as_ref().map_or_else(Snapshot::default, |dir| {
         serde_json::from_slice(&std::fs::read(dir.join("sample.json")).unwrap()).unwrap()
@@ -141,6 +155,8 @@ fn fluent_grid_fills_the_client_at_each_dpi_including_high_contrast() {
         (120, 694, 784),
         (144, 833, 943),
         (192, 928, 1062),
+        (144, 960, 1964),
+        (144, 3820, 1964),
     ] {
         let mut renderer = Renderer::new(dpi, skin);
         let info = BITMAPINFO {
@@ -171,9 +187,14 @@ fn fluent_grid_fills_the_client_at_each_dpi_including_high_contrast() {
                 ("contrast", contrast),
             ] {
                 renderer.paint(target.dc, (width, height), &palette, &sample, &config);
-                let y = renderer.px(renderer.logical(height) - 80);
-                // Both footer cards reach the navigation area, separated by canvas.
-                for x in [12, 22 + (renderer.logical(width) - 34) / 2] {
+                let w = renderer.logical(width);
+                let h = renderer.logical(height);
+                let grid_w = (w - 8).min(800);
+                let grid_x = (w - grid_w) / 2;
+                let grid_bottom = (h - 46).min(605);
+                let y = renderer.px(grid_bottom - 34);
+                // Both footer cards end inside the centered, height-limited grid.
+                for x in [grid_x + 8, grid_x + (grid_w + 10) / 2] {
                     assert_eq!(
                         GetPixel(dc, renderer.px(x), y),
                         palette.line,
@@ -181,6 +202,12 @@ fn fluent_grid_fills_the_client_at_each_dpi_including_high_contrast() {
                     );
                 }
                 assert_eq!(GetPixel(dc, width / 2, y), palette.bg);
+                if h > 700 {
+                    assert_eq!(
+                        GetPixel(dc, renderer.px(grid_x + 16), renderer.px(610)),
+                        palette.bg
+                    );
+                }
                 if let Some(dir) = &capture {
                     GdiFlush();
                     let data = std::slice::from_raw_parts(

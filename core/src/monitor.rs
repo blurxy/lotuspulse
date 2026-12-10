@@ -298,6 +298,7 @@ fn run(
     snapshots: &mpsc::SyncSender<Snapshot>,
     on_update: &impl Fn(),
 ) -> Result<()> {
+    let fleet = crate::fleet::Fleet::start_reported(&data);
     let mut sensors = NativeSensors::new(&data)?;
     let discovery_worker = DiscoveryWorker::new()?;
     let mut discovery = DiscoveryReport::default();
@@ -417,6 +418,9 @@ fn run(
             notice: None,
         };
         write_json(&data.join("latest.json"), &snapshot)?;
+        if let Some(fleet) = &fleet {
+            fleet.publish(&snapshot.reading, &snapshot.holders);
+        }
         let _ = snapshots.try_send(snapshot);
         on_update();
 

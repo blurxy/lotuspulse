@@ -276,6 +276,10 @@ unsafe fn perform(hwnd: HWND, action: RowAction) {
     }
 
     match action {
+        RowAction::Settings => {
+            unsafe { settings(hwnd) };
+            return;
+        }
         RowAction::Done => {
             unsafe { page(hwnd, false) };
             return;

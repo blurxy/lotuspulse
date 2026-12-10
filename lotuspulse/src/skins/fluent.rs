@@ -33,7 +33,8 @@ pub static SKIN: Skin = Skin {
     hero,
     readings,
     background: None,
-    list_header: Some(list_header),
+    list_header,
+    list_surface: |p| *p,
     row: Rows {
         radius: 9,
         border: true,
@@ -185,6 +186,29 @@ fn hero(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
         IconColors(body, text, body),
     );
     r.label(b.x + 39, b.y + 10, badge_w - 28, 23, 0, body, &badge, false);
+    if b.h < 100 {
+        r.label(
+            b.x + 13,
+            b.y + 34,
+            b.w - 26,
+            32,
+            3,
+            text,
+            &o.headline,
+            false,
+        );
+        r.label(
+            b.x + badge_w + 22,
+            b.y + 10,
+            b.w - badge_w - 35,
+            23,
+            4,
+            text,
+            &o.secondary,
+            true,
+        );
+        return;
+    }
     let mut headline_w = b.w - 26;
     if o.state == TrayState::Held
         && let Some(hold) = o.snapshot.holders.first()
@@ -608,19 +632,102 @@ fn readings(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
             badge: vram_status,
         },
     ];
-    const GAP: i32 = 10;
+    let gap = if b.h < 310 { 5 } else { 10 };
     const STRIP: i32 = 52;
-    let col = (b.w - GAP) / 2;
-    let row = (b.h - STRIP - 2 * GAP) / 2;
+    let col = (b.w - gap) / 2;
+    let row = (b.h - STRIP - 2 * gap) / 2;
+    let stacked = b.w < 425 || row < 116;
+    let stack_height = (b.h - STRIP - 4 * gap) / 4;
     for (i, t) in tiles.into_iter().enumerate() {
-        let (x, y) = ((i % 2) as i32 * (col + GAP), (i / 2) as i32 * (row + GAP));
+        if stacked {
+            let cell = Bounds::new(
+                b.x,
+                b.y + i as i32 * (stack_height + gap),
+                b.w,
+                stack_height,
+            );
+            card(r, cell, p);
+            let left = cell.x + 9;
+            t.device.draw(r, left, cell.y + 6, p.fg);
+            r.label(
+                left + 21,
+                cell.y + 2,
+                89,
+                23,
+                0,
+                p.fg,
+                t.device.title(),
+                false,
+            );
+            r.value(
+                Bounds::new(left + 113, cell.y + 2, cell.w - 237, 24),
+                p,
+                &t.value,
+                2,
+                false,
+            );
+            t.badge
+                .0
+                .paint(r, cell.x + cell.w - 9, cell.y + 4, p, t.badge.1);
+            r.label(left, cell.y + 24, 110, 18, 4, p.sub, &t.ceiling, false);
+            let side = if t.side.is_empty() {
+                String::new()
+            } else {
+                format!("{} {}", t.side, t.side_label)
+            };
+            let side_w = label_width(r, 4, &side) + 2;
+            let right = cell.x + cell.w - 9;
+            r.label(
+                left + 113,
+                cell.y + 24,
+                right - side_w - left - 119,
+                18,
+                4,
+                p.sub,
+                &t.footer,
+                false,
+            );
+            r.label(
+                right - side_w,
+                cell.y + 24,
+                side_w,
+                18,
+                4,
+                p.sub,
+                &side,
+                true,
+            );
+            if let Some(f) = t.fraction {
+                let width = cell.w - 18;
+                r.block(left, cell.y + cell.h - 5, width, 3, p.line, 2);
+                let fill = (width as f64 * f.clamp(0., 1.)).round() as i32;
+                if fill > 0 {
+                    r.block(
+                        left,
+                        cell.y + cell.h - 5,
+                        fill,
+                        3,
+                        if p.contrast {
+                            p.fg
+                        } else if matches!(t.badge.0, Badge::Alert) {
+                            p.hot
+                        } else {
+                            rgb(t.accent)
+                        },
+                        2,
+                    );
+                }
+            }
+            continue;
+        }
+        let (x, y) = ((i % 2) as i32 * (col + gap), (i / 2) as i32 * (row + gap));
         draw_tile(
             r,
             Bounds::new(
                 b.x + x,
                 b.y + y,
                 if x == 0 { col } else { b.w - x },
-                if y == 0 { row } else { b.h - STRIP - GAP - y },
+                if y == 0 { row } else { b.h - STRIP - gap - y },
             ),
             p,
             t,
@@ -661,7 +768,7 @@ fn readings(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
     .into_iter()
     .enumerate()
     {
-        let x = i as i32 * (col + GAP);
+        let x = i as i32 * (col + gap);
         let cell = Bounds::new(
             b.x + x,
             b.y + b.h - STRIP,
@@ -670,6 +777,21 @@ fn readings(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
         );
         card(r, cell, p);
         let left = cell.x + 12;
+        if cell.w < 213 {
+            r.label(left, cell.y + 3, cell.w - 24, 20, 0, p.fg, title, false);
+            let chip = badge.paint(r, cell.x + cell.w - 8, cell.y + 26, p, word);
+            r.label(
+                left,
+                cell.y + 26,
+                chip - left - 3,
+                20,
+                4,
+                p.sub,
+                detail,
+                false,
+            );
+            continue;
+        }
         let chip = badge.paint(r, cell.x + cell.w - 12, cell.y + 15, p, word);
         r.label(left, cell.y + 6, chip - left - 4, 20, 0, p.fg, title, false);
         r.label(
@@ -684,7 +806,8 @@ fn readings(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
         );
     }
 }
-fn list_header(r: &mut Renderer, b: Bounds, p: &Palette) {
-    r.block(b.x, b.y + b.h - 3, 42, 3, p.accent, 2);
-    r.block(b.x + 42, b.y + b.h - 2, b.w - 42, 1, p.line, 0);
+fn list_header(r: &mut Renderer, b: Bounds, p: &Palette, title: &str) {
+    card(r, b, p);
+    r.block(b.x + 9, b.y + 10, 4, b.h - 20, p.accent, 4);
+    r.label(b.x + 23, b.y, b.w - 34, b.h, 6, p.fg, title, false);
 }

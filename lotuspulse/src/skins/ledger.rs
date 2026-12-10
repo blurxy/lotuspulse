@@ -33,7 +33,8 @@ pub static SKIN: Skin = Skin {
     hero,
     readings,
     background: None,
-    list_header: Some(list_header),
+    list_header,
+    list_surface: |p| *p,
     row: Rows {
         radius: 0,
         border: true,
@@ -134,6 +135,7 @@ fn hero(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
         }
     };
     r.block(b.x, b.y, b.w, b.h, fill, 0);
+    let compact = b.h < 100;
     r.glyph(
         Bounds::new(b.x + b.w - 68, b.y + 19, 48, 48),
         o.state,
@@ -151,7 +153,7 @@ fn hero(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
     );
     r.label(
         b.x + 13,
-        b.y + 54,
+        b.y + if compact { 40 } else { 54 },
         b.w - 94,
         27,
         2,
@@ -159,6 +161,9 @@ fn hero(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
         &o.headline,
         false,
     );
+    if compact {
+        return;
+    }
     r.label(
         b.x + 13,
         b.y + 89,
@@ -224,28 +229,53 @@ fn readings(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
         r.limit(Bounds::new(x + 8, b.y + 82, col - 16, 18), p, m, false);
     }
     let y = b.y + 113;
-    r.block(b.x, y, b.w, 146, p.line, 0);
-    r.block(b.x + 1, y + 1, b.w - 2, 144, p.card, 0);
+    let row_h = (b.h - 115) / 4;
+    r.block(b.x, y, b.w, row_h * 4 + 2, p.line, 0);
+    r.block(b.x + 1, y + 1, b.w - 2, row_h * 4, p.card, 0);
     for (i, m) in o.readings[2..].iter().enumerate() {
-        let row = y + i as i32 * 36;
+        let row = y + i as i32 * row_h;
         r.label(
             b.x + 8,
             row,
             b.w - 235,
-            35,
+            row_h - 1,
             1,
             p.fg,
             &m.label.to_ascii_uppercase(),
             false,
         );
-        cells(r, Bounds::new(b.x + b.w - 225, row, 147, 35), p, m);
-        r.value(Bounds::new(b.x + b.w - 77, row, 69, 35), p, m, 1, true);
+        cells(r, Bounds::new(b.x + b.w - 225, row, 147, row_h - 1), p, m);
+        r.value(
+            Bounds::new(b.x + b.w - 77, row, 69, row_h - 1),
+            p,
+            m,
+            1,
+            true,
+        );
         if i != 3 {
-            r.block(b.x, row + 35, b.w, 1, p.line, 0);
+            r.block(b.x, row + row_h - 1, b.w, 1, p.line, 0);
         }
     }
 }
 
-fn list_header(r: &mut Renderer, b: Bounds, p: &Palette) {
-    r.block(b.x, b.y + b.h - 2, b.w, 2, p.fg, 0);
+fn list_header(r: &mut Renderer, b: Bounds, p: &Palette, title: &str) {
+    let (fill, text) = if p.contrast {
+        (p.card, p.fg)
+    } else if p.bg == rgb(0x0d100d) {
+        (p.accent, p.bg)
+    } else {
+        (p.fg, p.card)
+    };
+    r.block(b.x, b.y, b.w, b.h, fill, 0);
+    r.label(
+        b.x + 10,
+        b.y,
+        b.w - 50,
+        b.h,
+        6,
+        text,
+        &title.to_uppercase(),
+        false,
+    );
+    r.label(b.x + b.w - 41, b.y, 32, b.h, 0, text, "LP_", true);
 }

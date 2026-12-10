@@ -36,14 +36,14 @@ Source: "..\target\release\lotuspulse.exe"; DestName: "LotusPulseSetupControl.ex
 Source: "..\target\release\lotuspulse.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\lotuspulse-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\lotuspulse-cputemp.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "lotuspulse.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "lotuspulse.ico"; DestName: "lotuspulse-lotus.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\scripts\install-cputemp-task.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\uninstall-cputemp-task.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\LotusPulse"; Filename: "{app}\lotuspulse.exe"; Parameters: "--show"; WorkingDir: "{app}"; IconFilename: "{app}\lotuspulse.ico"; AppUserModelID: "{#AppUserModelId}"
+Name: "{userprograms}\LotusPulse"; Filename: "{app}\lotuspulse.exe"; Parameters: "--show"; WorkingDir: "{app}"; IconFilename: "{app}\lotuspulse-lotus.ico"; AppUserModelID: "{#AppUserModelId}"
 
 [Registry]
 Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "{#App}"; ValueData: """{app}\lotuspulse.exe"""; Tasks: startatlogin; Flags: uninsdeletevalue
@@ -52,7 +52,7 @@ Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: string; ValueName: "DisplayNam
 Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: string; ValueName: "DisplayVersion"; ValueData: "{#AppVersion}"
 Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: string; ValueName: "Publisher"; ValueData: "blurxy"
 Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: string; ValueName: "InstallLocation"; ValueData: "{app}"
-Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: string; ValueName: "DisplayIcon"; ValueData: "{app}\lotuspulse.ico"
+Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: string; ValueName: "DisplayIcon"; ValueData: "{app}\lotuspulse-lotus.ico"
 Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: string; ValueName: "UninstallString"; ValueData: """{uninstallexe}"""
 Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: string; ValueName: "QuietUninstallString"; ValueData: """{uninstallexe}"" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
 Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: dword; ValueName: "EstimatedSize"; ValueData: "{#EstimatedKiB}"

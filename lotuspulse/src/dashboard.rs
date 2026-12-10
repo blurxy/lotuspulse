@@ -1,11 +1,11 @@
 use crate::{
     Panel,
     palette::Palette,
-    panels::{Action, BUTTON_WIDTH, FOOTER, List, TOP, Tone},
+    panels::{Action, FOOTER, List, TOP, Tone},
     skins::Skin,
     tray::{IconColors, Icons, TrayState, health},
 };
-use lotuspulse_core::{Config, history::Cause, monitor::Snapshot, wide};
+use lotuspulse_core::{Config, SkinId, history::Cause, monitor::Snapshot, wide};
 use std::{fmt::Write, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{POINT, RECT, SIZE},
@@ -28,6 +28,19 @@ impl Bounds {
     pub fn inset(self, d: i32) -> Self {
         Self::new(self.x + d, self.y + d, self.w - 2 * d, self.h - 2 * d)
     }
+}
+
+// Keep the dashboard within reading distance on a wide monitor. Each face
+// has different fixed instruments above its flexible tiles or ledger.
+fn overview_bounds(w: i32, h: i32, skin: SkinId) -> Bounds {
+    let (margin, top, max_height) = match skin {
+        SkinId::FluentSovereign => (4, 5, if w < 449 { 432 } else { 600 }),
+        SkinId::LotusInInk => (16, 10, 520),
+        SkinId::PhosphorLedger => (16, 10, 464),
+        SkinId::NeedleAndLamp => (16, 10, 524),
+    };
+    let width = (w - 2 * margin).min(800);
+    Bounds::new((w - width) / 2, top, width, (h - 46 - top).min(max_height))
 }
 
 pub struct Reading {
@@ -730,22 +743,44 @@ impl Renderer {
         entries: &[Reading],
         height: i32,
         radius: i32,
+        font: usize,
     ) {
+        let label_pixels = entries
+            .iter()
+            .map(|m| self.text_width(font, m.label))
+            .max()
+            .unwrap_or(0);
+        let label_w = (self.logical(label_pixels) + 8).min(b.w / 2);
+        let value_w = b.w / 4;
         for (idx, m) in entries.iter().enumerate() {
             let y = b.y + idx as i32 * height;
             self.block(b.x, y, b.w, 1, p.line, 0);
-            self.label(b.x + 2, y + 1, b.w / 3, height - 4, 1, p.fg, m.label, false);
+            self.label(
+                b.x + 2,
+                y + 1,
+                label_w - 4,
+                height - 4,
+                font,
+                p.fg,
+                m.label,
+                false,
+            );
             self.meter(
-                Bounds::new(b.x + b.w / 3, y + height / 2 - 3, b.w / 3 - 12, 5),
+                Bounds::new(
+                    b.x + label_w,
+                    y + height / 2 - 3,
+                    b.w - label_w - value_w - 8,
+                    5,
+                ),
                 p,
                 m,
                 radius,
             );
             self.value(
-                Bounds::new(b.x + b.w * 2 / 3 - 4, y + 1, b.w / 3 + 2, height - 4),
+                Bounds::new(b.x + b.w - value_w, y + 1, value_w - 2, height - 4),
                 p,
                 m,
-                1,
+                font,
                 true,
             );
         }
@@ -787,12 +822,11 @@ impl Renderer {
             return;
         };
         let o = Overview::new(snapshot, config);
-        let fluent = config.skin() == lotuspulse_core::SkinId::FluentSovereign;
-        let inner = if fluent {
-            Bounds::new(4, 5, w - 8, h - 51)
-        } else {
-            Bounds::new(16, 10, w - 32, h - 56)
-        };
+        let skin = config.skin();
+        let fluent = skin == SkinId::FluentSovereign;
+        let compact = h < 510;
+        let hero_height = if compact { 72 } else { 129 };
+        let inner = overview_bounds(w, h, skin);
         if !fluent && self.skin.background.is_none() {
             self.block(
                 inner.x,
@@ -805,20 +839,141 @@ impl Renderer {
         }
         (self.skin.hero)(
             self,
-            Bounds::new(inner.x + 8, inner.y + 5, inner.w - 16, 129),
+            Bounds::new(inner.x + 8, inner.y + 5, inner.w - 16, hero_height),
             p,
             &o,
         );
-        let mut readings = Bounds::new(inner.x + 8, inner.y + 142, inner.w - 16, 277);
-        if fluent || config.skin() == lotuspulse_core::SkinId::LotusInInk {
-            readings.h = inner.y + inner.h - 8 - readings.y;
+        let readings_y = inner.y + hero_height + 13;
+        let mut readings = Bounds::new(
+            inner.x + 8,
+            readings_y,
+            inner.w - 16,
+            inner.y + inner.h - readings_y - 8,
+        );
+        if h < 435 {
+            self.short_readings(readings, p, &o);
+        } else if fluent || skin == SkinId::LotusInInk {
             (self.skin.readings)(self, readings, p, &o);
         } else {
+            let status_height = if compact { 26 } else { 52 };
+            readings.h -= status_height;
             (self.skin.readings)(self, readings, p, &o);
-            self.status_columns(inner, (h - 100).max(421), p, &o);
+            let status_y = readings.y + readings.h;
+            if compact {
+                self.status_line(
+                    Bounds::new(readings.x, status_y, readings.w, status_height),
+                    p,
+                    &o,
+                );
+            } else {
+                self.status_columns(inner, status_y, p, &o);
+            }
+        }
+        let activity_y = inner.y + inner.h + 12;
+        let activity_height = h - FOOTER - activity_y - 8;
+        if activity_height >= 110 && !snapshot.activity.top_memory.is_empty() {
+            let area = Bounds::new(inner.x + 8, activity_y, inner.w - 16, activity_height);
+            self.memory_processes(area, p, snapshot);
         }
         self.navigation(w, h, p, Panel::Overview);
         self.end(to, size, saved);
+    }
+
+    fn short_readings(&mut self, b: Bounds, p: &Palette, o: &Overview<'_>) {
+        let face = (self.skin.list_surface)(p);
+        let radius = self.skin.row.radius;
+        let gap = 4;
+        let col = (b.w - gap) / 2;
+        let row = ((b.h - 26 - 3 * gap) / 3).min(64);
+        let labels = [
+            "CPU temp",
+            "GPU temp",
+            "CPU utility",
+            "Commit",
+            "VRAM",
+            "Free RAM",
+        ];
+        for (i, m) in o.readings.iter().enumerate() {
+            let x = b.x + i as i32 % 2 * (col + gap);
+            let y = b.y + i as i32 / 2 * (row + gap);
+            self.block(x, y, col, row, face.line, radius);
+            self.block(x + 1, y + 1, col - 2, row - 2, face.card, radius);
+            let measured = self.text_width(0, labels[i]);
+            let label_w = self.logical(measured) + 3;
+            self.label(
+                x + 7,
+                y + 1,
+                label_w,
+                row - 8,
+                0,
+                face.sub,
+                labels[i],
+                false,
+            );
+            self.value(
+                Bounds::new(x + label_w + 9, y + 1, col - label_w - 16, row - 8),
+                &face,
+                m,
+                0,
+                true,
+            );
+            self.meter(
+                Bounds::new(x + 7, y + row - 7, col - 14, 3),
+                &face,
+                m,
+                radius,
+            );
+        }
+        let y = b.y + 3 * (row + gap);
+        self.status_line(Bounds::new(b.x, y, b.w, 26), p, o);
+    }
+
+    fn status_line(&mut self, b: Bounds, p: &Palette, o: &Overview<'_>) {
+        let half = b.w / 2;
+        self.formatted(
+            b.x,
+            b.y,
+            half,
+            b.h,
+            0,
+            p.fg,
+            format_args!("Keep-awake  {}", o.keep_awake_label()),
+            false,
+        );
+        self.formatted(
+            b.x + half,
+            b.y,
+            b.w - half,
+            b.h,
+            0,
+            p.fg,
+            format_args!("Resource holds  {}", o.snapshot.holders.len()),
+            true,
+        );
+    }
+
+    fn memory_processes(&mut self, b: Bounds, p: &Palette, snapshot: &Snapshot) {
+        let surface = (self.skin.list_surface)(p);
+        // A section label, not the page title: the Overview hero must stay the largest heading.
+        self.block(b.x + 2, b.y + 12, 3, 20, surface.accent, 2);
+        self.label(b.x + 14, b.y + 4, b.w - 20, 36, 0, surface.fg, "Memory by process", false);
+        let count = ((b.h - 46) / 32).min(5) as usize;
+        for (i, proc) in snapshot.activity.top_memory.iter().take(count).enumerate() {
+            let y = b.y + 46 + i as i32 * 32;
+            self.block(b.x, y, b.w, 32, surface.card, self.skin.row.radius);
+            self.label(b.x + 10, y, b.w - 120, 31, 1, surface.fg, &proc.name, false);
+            self.formatted(
+                b.x + b.w - 105,
+                y,
+                95,
+                31,
+                1,
+                surface.fg,
+                format_args!("{:.2} GiB", proc.working_set_gb),
+                true,
+            );
+            self.block(b.x + 8, y + 31, b.w - 16, 1, surface.line, 0);
+        }
     }
 
     fn status_columns(&mut self, inner: Bounds, y: i32, p: &Palette, o: &Overview<'_>) {
@@ -869,30 +1024,22 @@ impl Renderer {
         };
         let rows = self.skin.row;
         let page = Bounds::new(16, 5, w - 36, h - 51);
-        self.block(page.x, page.y, page.w, page.h, p.card, 0);
-        self.label(
-            22,
-            0,
-            w - 44,
-            50,
-            6,
-            p.fg,
-            match panel {
-                Panel::Connect => "Connect your AI apps",
-                Panel::Appearance => "Appearance",
-                _ => "Details",
-            },
-            false,
-        );
-        if let Some(header) = self.skin.list_header {
-            header(self, Bounds::new(22, 4, w - 48, TOP - 8), p);
-        }
+        let surface = (self.skin.list_surface)(p);
+        let title = match panel {
+            Panel::Connect => "Connect your AI apps",
+            Panel::Appearance => "Appearance",
+            _ => "Details",
+        };
+        let header = Bounds::new(page.x, page.y, page.w, TOP - page.y - 4);
+        (self.skin.list_header)(self, header, &surface, title);
+        let button_w = crate::panels::button_width(w);
         let clip = unsafe { SaveDC(self.dc) };
         unsafe { IntersectClipRect(self.dc, 0, self.px(TOP), size.0, self.px(h - FOOTER)) };
         let mut y = TOP - list.scroll;
         for line in &list.lines {
             let height = line.height();
             if y + height > TOP && y < h - FOOTER {
+                let p = &surface;
                 let accent = match line.tone {
                     Tone::Normal => p.fg,
                     Tone::Muted => p.sub,
@@ -901,12 +1048,15 @@ impl Renderer {
                     Tone::Error => p.hot,
                 };
                 if line.section {
-                    self.label(22, y + 2, w - 44, height, 0, p.sub, &line.title, false);
+                    self.block(page.x, y + 1, page.w, height - 2, p.tint, rows.radius);
+                    self.block(page.x + 4, y + 7, 3, height - 14, p.accent, rows.radius);
+                    self.label(28, y, w - 54, height, 0, p.fg, &line.title, false);
                 } else {
                     if rows.border {
                         self.block(16, y + 1, w - 36, height - 3, p.line, rows.radius);
                         self.block(17, y + 2, w - 38, height - 5, p.card, rows.radius);
                     } else {
+                        self.block(page.x, y, page.w, height, p.card, 0);
                         self.block(22, y + height - 1, w - 48, 1, p.line, 0);
                     }
                     let x = if let Some(glyph) = line.glyph {
@@ -927,13 +1077,17 @@ impl Renderer {
                         - x
                         - 38
                         - if line.button.is_some() {
-                            BUTTON_WIDTH + 6
+                            button_w + 6
                         } else {
                             0
                         };
                     if line.detail.is_empty() {
                         self.label(x, y, left_width, height, 1, accent, &line.title, false);
-                    } else if rows.columns && line.button.is_none() && panel != Panel::Appearance {
+                    } else if w >= 500
+                        && rows.columns
+                        && line.button.is_none()
+                        && panel != Panel::Appearance
+                    {
                         let title_width = left_width / 3;
                         self.label(x, y, title_width, height, 1, p.fg, &line.title, false);
                         self.label(
@@ -951,7 +1105,7 @@ impl Renderer {
                         self.label(x, y + 24, left_width, 21, 4, accent, &line.detail, false);
                     }
                     if let Some(button) = &line.button {
-                        let x = w - BUTTON_WIDTH - 30;
+                        let x = w - button_w - 30;
                         let focused = list.focused.as_ref() == Some(&button.action);
                         let hovered = list.hover.as_ref() == Some(&button.action);
                         let pressed = list.pressed.as_ref() == Some(&button.action);
@@ -963,7 +1117,7 @@ impl Renderer {
                             _ => Rank::Neutral,
                         };
                         self.key(
-                            Bounds::new(x, y + 7, BUTTON_WIDTH, height - 14),
+                            Bounds::new(x, y + 7, button_w, height - 14),
                             p,
                             rank,
                             button.caption,

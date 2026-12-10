@@ -33,7 +33,8 @@ pub static SKIN: Skin = Skin {
     hero,
     readings,
     background: None,
-    list_header: Some(list_header),
+    list_header,
+    list_surface: |p| *p,
     row: Rows {
         radius: 0,
         border: false,
@@ -144,8 +145,34 @@ fn tray_colors(state: TrayState, dark: bool) -> IconColors {
     IconColors(rgb(face), rgb(cutout), rgb(normal))
 }
 
-fn list_header(r: &mut Renderer, b: Bounds, p: &Palette) {
-    rule(r, b.x, b.y + b.h - 2, b.w, p);
+fn list_header(r: &mut Renderer, b: Bounds, p: &Palette, title: &str) {
+    r.block(b.x, b.y, b.w, b.h, p.card, 0);
+    let mark = Bounds::new(b.x + b.w - 46, b.y + 2, 36, 36);
+    if !p.contrast {
+        lotus(r, mark, p);
+    }
+    let font = if r.text_width(6, title) <= r.px(b.w - 60) {
+        6
+    } else {
+        2
+    };
+    r.label(b.x + 6, b.y, b.w - 60, b.h - 4, font, p.fg, title, false);
+    rule(r, b.x + 5, b.y + b.h - 4, b.w - 10, p);
+}
+
+fn lotus(r: &mut Renderer, mark: Bounds, p: &Palette) {
+    let dark = p.card == SKIN.palette[1].card;
+    r.artwork(mark, u64::from(dark), false, |r, b| {
+        let (side, bmp): (i32, &[u8]) = match (dark, r.px(b.w)) {
+            (false, ..=72) => (72, include_bytes!("../../assets/ink/light-72.bmp")),
+            (false, 73..=108) => (108, include_bytes!("../../assets/ink/light-108.bmp")),
+            (false, _) => (144, include_bytes!("../../assets/ink/light-144.bmp")),
+            (true, ..=72) => (72, include_bytes!("../../assets/ink/dark-72.bmp")),
+            (true, 73..=108) => (108, include_bytes!("../../assets/ink/dark-108.bmp")),
+            (true, _) => (144, include_bytes!("../../assets/ink/dark-144.bmp")),
+        };
+        r.draw_bmp24(b, side, bmp);
+    });
 }
 
 fn rule(r: &Renderer, x: i32, y: i32, width: i32, p: &Palette) {
@@ -154,17 +181,21 @@ fn rule(r: &Renderer, x: i32, y: i32, width: i32, p: &Palette) {
 
 fn hero(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
     r.block(b.x, b.y, b.w, b.h, p.card, 0);
-    let title_width = b.w - if p.contrast { 8 } else { 100 };
-    let title_font = if r.text_width(3, o.state.heading()) <= r.px(title_width) {
+    let compact = b.h < 100;
+    let mark_side = if compact { 40 } else { 72 };
+    let title_width = b.w - if p.contrast { 8 } else { mark_side + 28 };
+    let title_font = if !compact && r.text_width(3, o.state.heading()) <= r.px(title_width) {
         3
-    } else {
+    } else if !compact && r.text_width(6, o.state.heading()) <= r.px(title_width) {
         6
+    } else {
+        2
     };
     r.label(
         b.x + 4,
         b.y,
         title_width,
-        70,
+        if compact { 39 } else { 70 },
         title_font,
         p.fg,
         o.state.heading(),
@@ -172,38 +203,29 @@ fn hero(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
     );
     r.label(
         b.x + 6,
-        b.y + 69,
-        b.w - 103,
+        b.y + if compact { 37 } else { 69 },
+        title_width,
         27,
         2,
         p.fg,
         &o.headline,
         false,
     );
-    r.label(
-        b.x + 6,
-        b.y + 96,
-        b.w - 103,
-        23,
-        4,
-        p.sub,
-        &o.secondary,
-        false,
-    );
+    if !compact {
+        r.label(
+            b.x + 6,
+            b.y + 96,
+            b.w - 103,
+            23,
+            4,
+            p.sub,
+            &o.secondary,
+            false,
+        );
+    }
     if !p.contrast {
-        let mark = Bounds::new(b.x + b.w - 87, b.y + 12, 72, 72);
-        let dark = p.card == SKIN.palette[1].card;
-        r.artwork(mark, u64::from(dark), false, |r, b| {
-            let (side, bmp): (i32, &[u8]) = match (dark, r.px(b.w)) {
-                (false, ..=72) => (72, include_bytes!("../../assets/ink/light-72.bmp")),
-                (false, 73..=108) => (108, include_bytes!("../../assets/ink/light-108.bmp")),
-                (false, _) => (144, include_bytes!("../../assets/ink/light-144.bmp")),
-                (true, ..=72) => (72, include_bytes!("../../assets/ink/dark-72.bmp")),
-                (true, 73..=108) => (108, include_bytes!("../../assets/ink/dark-108.bmp")),
-                (true, _) => (144, include_bytes!("../../assets/ink/dark-144.bmp")),
-            };
-            r.draw_bmp24(b, side, bmp);
-        });
+        let mark = Bounds::new(b.x + b.w - mark_side - 15, b.y + 12, mark_side, mark_side);
+        lotus(r, mark, p);
     }
     rule(r, b.x + 4, b.y + b.h - 6, b.w - 8, p);
 }
@@ -221,30 +243,32 @@ fn readings(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
     let table = Bounds::new(b.x + 6, b.y + 126, b.w - 12, b.h - 126);
     let metrics = &o.readings[2..];
     let height = table.h / (metrics.len() as i32 + 2);
-    r.ledger(table, p, metrics, height, 0);
+    // Sitka 20 needs about 30 DIP per row; narrow windows drop to the 16 px face instead of clipping.
+    let font = if height >= 30 { 1 } else { 4 };
+    r.ledger(table, p, metrics, height, 0, font);
     let x = table.x + 2;
     let w = table.w - 6;
     let y = table.y + metrics.len() as i32 * height;
-    r.label(x, y, w / 2, height, 1, p.fg, "Keep-awake", false);
+    r.label(x, y, w / 2, height, font, p.fg, "Keep-awake", false);
     r.label(
         x + w / 2,
         y,
         w - w / 2,
         height,
-        1,
+        font,
         p.fg,
         o.keep_awake_label(),
         true,
     );
     let y = y + height;
     r.block(table.x, y, table.w, 1, p.line, 0);
-    r.label(x, y, w / 2, height, 1, p.fg, "Resource holds", false);
+    r.label(x, y, w / 2, height, font, p.fg, "Resource holds", false);
     r.formatted(
         x + w / 2,
         y,
         w - w / 2,
         height,
-        1,
+        font,
         p.fg,
         format_args!("{}", o.snapshot.holders.len()),
         true,

@@ -33,7 +33,8 @@ pub static SKIN: Skin = Skin {
     hero,
     readings,
     background: Some(plate),
-    list_header: Some(list_header),
+    list_header,
+    list_surface: glass,
     row: Rows {
         radius: 5,
         border: true,
@@ -111,6 +112,9 @@ fn glass(p: &Palette) -> Palette {
         warm: rgb(0xffb13b),
         hot: rgb(0xff5a1f),
         tint: rgb(0x191614),
+        button_hover: rgb(0x393228),
+        button_pressed: rgb(0x514737),
+        selected_text: rgb(0x0f0d0c),
         ..*p
     }
 }
@@ -129,9 +133,15 @@ fn plate(r: &mut Renderer, b: Bounds, p: &Palette) {
     });
 }
 
-fn list_header(r: &mut Renderer, b: Bounds, p: &Palette) {
-    r.block(b.x, b.y + b.h - 3, b.w, 2, p.line, 0);
-    r.block(b.x, b.y + b.h - 3, 42, 2, p.accent, 0);
+fn list_header(r: &mut Renderer, b: Bounds, p: &Palette, title: &str) {
+    r.block(b.x, b.y, b.w, b.h, p.line, 5);
+    let inner = b.inset(2);
+    r.block(inner.x, inner.y, inner.w, inner.h, p.card, 4);
+    r.label(b.x + 16, b.y, b.w - 50, b.h, 6, p.fg, title, false);
+    r.ellipse(
+        Bounds::new(b.x + b.w - 25, b.y + b.h / 2 - 5, 10, 10),
+        p.accent,
+    );
 }
 
 fn hero(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
@@ -139,6 +149,34 @@ fn hero(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
     let color = o.state_color(&glass);
     r.block(b.x, b.y, b.w, b.h, glass.line, 6);
     r.block(b.x + 1, b.y + 1, b.w - 2, b.h - 2, glass.card, 5);
+    if b.h < 100 {
+        r.label(
+            b.x + 12,
+            b.y + 2,
+            b.w - 54,
+            39,
+            3,
+            color,
+            &o.state.heading().to_uppercase(),
+            false,
+        );
+        r.label(
+            b.x + 13,
+            b.y + 39,
+            b.w - 26,
+            25,
+            2,
+            glass.fg,
+            &o.headline,
+            false,
+        );
+        r.glyph(
+            Bounds::new(b.x + b.w - 37, b.y + 12, 23, 23),
+            o.state,
+            IconColors(glass.card, color, color),
+        );
+        return;
+    }
     r.label(
         b.x + 12,
         b.y + 6,
@@ -220,10 +258,11 @@ fn readings(r: &mut Renderer, b: Bounds, p: &Palette, o: &Overview<'_>) {
         dial(r, Bounds::new(x, b.y, col, 160), p, &p_glass, m);
     }
     let y = b.y + 167;
-    r.block(b.x, y, b.w, 100, p_glass.line, 5);
-    r.block(b.x + 1, y + 1, b.w - 2, 98, p_glass.card, 5);
+    let row_h = (b.h - 171) / 4;
+    r.block(b.x, y, b.w, row_h * 4 + 4, p_glass.line, 5);
+    r.block(b.x + 1, y + 1, b.w - 2, row_h * 4 + 2, p_glass.card, 5);
     for (i, m) in o.readings[2..].iter().enumerate() {
-        let at = y + 2 + i as i32 * 24;
+        let at = y + 2 + i as i32 * row_h + (row_h - 22) / 2;
         let x = b.x + b.w / 3;
         let width = b.w / 3;
         r.label(

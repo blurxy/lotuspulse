@@ -1,5 +1,6 @@
 pub mod advisors;
 pub mod cpu_temp;
+mod fleet;
 pub mod history;
 pub mod instance;
 pub mod mcp_advisor;

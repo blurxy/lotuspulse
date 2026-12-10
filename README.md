@@ -131,6 +131,36 @@ Default admission limits are 90% VRAM, 90% commit, at least 4 GiB free RAM and 8
 
 Optional offload requires a locally configured `offload` object with `name`, `sshHost` and `approvedHost`. The bare hostname must match the explicit approval. Earlier configurations need that field before probing resumes. Only declared portable CPU work is eligible. The server reads remote load and memory using batch SSH with an existing trusted host key. It returns a local decision on errors. While the tray is running, the server reads samples younger than ten seconds and asks the client to retry when a fresh sample is unavailable. It samples directly after the tray exits. Keep-awake and recording require the tray.
 
+## Pulse Fleet (optional)
+
+LotusPulse can serve the read-only [Pulse Fleet v1](https://github.com/blurxy/omarchypulse/blob/main/docs/fleet-protocol.md) summary. Other Pulse apps on your tailnet use it to show this machine beside theirs. It is off by default.
+
+- It shares only coarse readings: temperatures, CPU busy, free RAM and VRAM, disk %, and slot counts. It never shares process names, paths, users or window titles.
+- It binds only to this machine's Tailscale address. It accepts requests only when they carry a per-peer bearer token and come from that peer's Tailscale identity, checked with WhoIs.
+
+To turn it on:
+
+1. Create `%LOCALAPPDATA%\LotusPulse\fleet.json`, readable only by your account:
+
+```json
+{
+  "bind": "<THIS_MACHINE_TAILSCALE_IPV4>:47735",
+  "peers": [
+    { "name": "laptop", "node_id": "<PEER_STABLE_ID>", "inbound_token": "<64_HEX_TOKEN>" }
+  ]
+}
+```
+
+2. On the peer, set the matching `outbound_token` and this machine's address.
+3. Allow inbound TCP on that port, on the Tailscale adapter only (admin PowerShell):
+
+```powershell
+New-NetFirewallRule -DisplayName 'LotusPulse Fleet v1' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 47735 -InterfaceAlias 'Tailscale' -RemoteAddress 100.64.0.0/10,fd7a:115c:a1e0::/48 -Program "$env:LOCALAPPDATA\Programs\LotusPulse\lotuspulse.exe" -Profile Any
+```
+
+4. Make sure your tailnet policy lets the peer reach this machine on that port.
+5. Restart LotusPulse. If Fleet doesn't start, read `fleet-error.json` in the same folder.
+
 ## Credits
 
 - Lotus in Ink designed by GPT-6.2 Astra
