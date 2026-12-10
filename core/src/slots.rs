@@ -167,20 +167,29 @@ fn active_holds(holds: Vec<Hold>, time: u64, identity: impl Fn(u32) -> Identity)
 
 fn reasons(limits: Limits, reading: &Reading, budget: Budget) -> Vec<String> {
     let mut reasons = Vec::new();
-    let check_max =
-        |reasons: &mut Vec<String>, name, current: Option<f64>, add, max: Option<f64>, unit| {
-            match current.zip(max) {
-                Some((current, max)) if current + add > max => {
-                    reasons.push(format!(
-                        "{name}: projected {:.2} {unit} exceeds {:.2} {unit}",
-                        current + add,
-                        max
-                    ));
-                }
-                None => reasons.push(format!("{name}: reading unavailable")),
-                _ => {}
+    let check_max = |reasons: &mut Vec<String>,
+                     name,
+                     current: Option<f64>,
+                     add: f64,
+                     max: Option<f64>,
+                     unit| {
+        // A request only competes for the resources it asks for: a CPU build with no VRAM
+        // budget must not be refused because a resident model already fills the GPU.
+        if add <= 0.0 {
+            return;
+        }
+        match current.zip(max) {
+            Some((current, max)) if current + add > max => {
+                reasons.push(format!(
+                    "{name}: projected {:.2} {unit} exceeds {:.2} {unit}",
+                    current + add,
+                    max
+                ));
             }
-        };
+            None => reasons.push(format!("{name}: reading unavailable")),
+            _ => {}
+        }
+    };
     check_max(
         &mut reasons,
         "VRAM",
@@ -204,6 +213,7 @@ fn reasons(limits: Limits, reading: &Reading, budget: Budget) -> Vec<String> {
         "GiB",
     );
     match reading.available_gb {
+        _ if budget.ram_gb <= 0.0 => {}
         Some(free) if free - budget.ram_gb < limits.free_ram_gb => reasons.push(format!(
             "Free RAM: projected {:.2} GiB below {:.2} GiB",
             free - budget.ram_gb,
@@ -438,6 +448,24 @@ mod tests {
         full.cpu_pct = Some(70.0);
         let busy = reasons(Limits::default(), &full, request("a").budget);
         assert_eq!(busy.len(), 3);
+    }
+
+    #[test]
+    fn cpu_build_ignores_a_full_gpu_but_gpu_claims_do_not() {
+        let mut gpu_full = reading();
+        gpu_full.gpu = Some(Gpu {
+            used_gb: Some(9.8),
+            total_gb: Some(10.0),
+            ..Gpu::default()
+        });
+        let build = Budget {
+            vram_gb: 0.0,
+            ram_gb: 1.5,
+            cpu_pct: 30.0,
+        };
+        assert!(reasons(Limits::default(), &gpu_full, build).is_empty());
+        let model = reasons(Limits::default(), &gpu_full, request("a").budget);
+        assert!(model.iter().any(|r| r.starts_with("VRAM")));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 pub mod advisors;
 pub mod cpu_temp;
-mod fleet;
+pub mod fleet;
 pub mod history;
 pub mod instance;
 pub mod mcp_advisor;
@@ -346,7 +346,12 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().ok_or("missing parent directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(temp.as_file_mut(), value)?;
+    {
+        use std::io::{BufWriter, Write};
+        let mut writer = BufWriter::new(temp.as_file_mut());
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
     temp.persist(path)?;
     Ok(())
 }

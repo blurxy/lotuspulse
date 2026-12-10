@@ -4,6 +4,7 @@ mod alerts;
 mod connect;
 mod dashboard;
 mod details;
+mod fleet;
 mod launch;
 mod palette;
 mod panel_input;
@@ -64,6 +65,7 @@ use windows_sys::Win32::{
 const SAMPLE: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
 const CONNECTION: u32 = WM_APP + 3;
+const FLEET_UPDATE: u32 = WM_APP + 5;
 const ACTION_RESULT: u32 = WM_APP + 4;
 const CONNECT_MENU: u32 = 174;
 const APPEARANCE_MENU: u32 = 175;
@@ -77,13 +79,15 @@ enum Panel {
     Details,
     Connect,
     Appearance,
+    Fleet,
 }
 
 impl Panel {
-    const NAVIGATION: [(Self, &'static str); 4] = [
+    const NAVIGATION: [(Self, &'static str); 5] = [
         (Self::Overview, "Overview"),
         (Self::Details, "Details"),
         (Self::Connect, "Connect"),
+        (Self::Fleet, "Fleet"),
         (Self::Appearance, "Settings"),
     ];
 
@@ -109,6 +113,7 @@ struct Ui {
     shelf: StableState,
     tip: String,
     connect: Connect,
+    fleet: fleet::View,
     list: List,
     action_reply: Option<mpsc::Receiver<Result<()>>>,
     quit_when_ready: bool,
@@ -244,6 +249,7 @@ unsafe fn run() -> Result<()> {
                 shelf: StableState::default(),
                 tip: TrayState::Unknown.label().into(),
                 connect: Connect::new(),
+                fleet: fleet::View::default(),
                 list: List::default(),
                 action_reply: None,
                 quit_when_ready: false,
@@ -293,6 +299,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         match message {
             SAMPLE => refresh(hwnd),
             CONNECTION => connection_ready(hwnd),
+            FLEET_UPDATE => fleet::updated(hwnd),
             ACTION_RESULT => action_ready(hwnd),
             TRAY if l as u32 == WM_LBUTTONUP => open_panel(hwnd),
             TRAY if l as u32 == WM_RBUTTONUP => popup(hwnd),
@@ -316,6 +323,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     if let Some(ui) = s.borrow_mut().as_mut() {
                         ui.monitor
                             .panel(if w != 0 { ui.panel.monitor() } else { None });
+                        ui.fleet.visible(
+                            hwnd,
+                            &ui.data,
+                            w != 0 && IsIconic(hwnd) == 0 && ui.panel == Panel::Fleet,
+                        );
                         if w == 0 {
                             ui.renderer.release_buffer();
                         }
@@ -362,6 +374,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                             Panel::Details => page(hwnd, true),
                             Panel::Connect => show_connect(hwnd, None),
                             Panel::Appearance => show_appearance(hwnd),
+                            Panel::Fleet => fleet::open(hwnd),
                         }
                     }
                 }
@@ -372,6 +385,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                         0x31 => page(hwnd, false),
                         0x32 => page(hwnd, true),
                         0x33 => show_connect(hwnd, None),
+                        0x34 => fleet::open(hwnd),
+                        0x35 => show_appearance(hwnd),
                         0x53 => settings(hwnd),
                         _ => return DefWindowProcW(hwnd, message, w, l),
                     }
@@ -393,6 +408,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 if IsWindowVisible(hwnd) != 0 {
                     STATE.with(|s| {
                         if let Some(ui) = s.borrow_mut().as_mut() {
+                            ui.fleet.visible(
+                                hwnd,
+                                &ui.data,
+                                w as u32 != SIZE_MINIMIZED && ui.panel == Panel::Fleet,
+                            );
                             if w as u32 == SIZE_MINIMIZED {
                                 ui.renderer.release_buffer();
                             }
@@ -549,6 +569,9 @@ unsafe fn refresh(hwnd: HWND) {
                     },
                 );
             }
+            if visible && ui.panel == Panel::Fleet {
+                ui.fleet.local_sample(&ui.snapshot);
+            }
             if visible && ui.panel == Panel::Details {
                 ui.list.lines = details::lines(
                     &ui.snapshot,
@@ -646,6 +669,11 @@ unsafe fn paint(hwnd: HWND, dc: HDC) {
                         &ui.config,
                     );
                 } else {
+                    if ui.panel == Panel::Fleet {
+                        ui.list.lines = ui.fleet.lines(ui.config.cpu_heat_c);
+                        let h = r.bottom * 96 / GetDpiForWindow(hwnd).max(96) as i32;
+                        ui.list.scroll = ui.list.scroll.min(ui.list.max_scroll(h));
+                    }
                     ui.renderer.paint_list(
                         dc,
                         (r.right, r.bottom),
@@ -759,6 +787,7 @@ unsafe fn page(hwnd: HWND, detail: bool) {
             ui.list = List::default();
         }
         ui.panel = page;
+        ui.fleet.hide();
         if visible {
             ui.monitor.panel(Some(detail));
         }
@@ -978,6 +1007,7 @@ unsafe fn show_appearance(hwnd: HWND) {
         if let Some(ui) = s.borrow_mut().as_mut() {
             if ui.panel != Panel::Appearance {
                 ui.panel = Panel::Appearance;
+                ui.fleet.hide();
                 ui.monitor.panel(None);
                 ui.list = List::default();
             }

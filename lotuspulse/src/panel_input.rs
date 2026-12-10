@@ -38,6 +38,7 @@ pub unsafe fn show_connect(hwnd: HWND, client: Option<connect::Client>) {
             return;
         };
         ui.panel = Panel::Connect;
+        ui.fleet.hide();
         ui.monitor.panel(None);
         ui.connect.destination = client;
         ui.list = List::default();

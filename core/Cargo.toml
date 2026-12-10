@@ -5,6 +5,9 @@ license-file.workspace = true
 version.workspace = true
 edition.workspace = true
 
+[features]
+fleet-qa = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

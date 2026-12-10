@@ -57,6 +57,7 @@ pub struct Line {
     pub tone: Tone,
     pub button: Option<Button>,
     pub section: bool,
+    pub fleet: Option<crate::fleet::Row>,
 }
 
 impl Line {
@@ -68,6 +69,7 @@ impl Line {
             tone: Tone::Normal,
             button: None,
             section: false,
+            fleet: None,
         }
     }
 
@@ -94,7 +96,9 @@ impl Line {
     }
 
     pub fn height(&self) -> i32 {
-        if self.section {
+        if let Some(row) = &self.fleet {
+            row.height()
+        } else if self.section {
             29
         } else if self.detail.is_empty() {
             35

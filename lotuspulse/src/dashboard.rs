@@ -956,7 +956,16 @@ impl Renderer {
         let surface = (self.skin.list_surface)(p);
         // A section label, not the page title: the Overview hero must stay the largest heading.
         self.block(b.x + 2, b.y + 12, 3, 20, surface.accent, 2);
-        self.label(b.x + 14, b.y + 4, b.w - 20, 36, 0, surface.fg, "Memory by process", false);
+        self.label(
+            b.x + 14,
+            b.y + 4,
+            b.w - 20,
+            36,
+            0,
+            surface.fg,
+            "Memory by process",
+            false,
+        );
         let count = ((b.h - 46) / 32).min(5) as usize;
         for (i, proc) in snapshot.activity.top_memory.iter().take(count).enumerate() {
             let y = b.y + 46 + i as i32 * 32;
@@ -1025,9 +1034,19 @@ impl Renderer {
         let rows = self.skin.row;
         let page = Bounds::new(16, 5, w - 36, h - 51);
         let surface = (self.skin.list_surface)(p);
+        let fleet_title;
         let title = match panel {
             Panel::Connect => "Connect your AI apps",
             Panel::Appearance => "Appearance",
+            Panel::Fleet => {
+                let n = list
+                    .lines
+                    .iter()
+                    .filter(|line| matches!(line.fleet, Some(crate::fleet::Row::Machine { .. })))
+                    .count();
+                fleet_title = format!("Fleet · {n} machine{}", if n == 1 { "" } else { "s" });
+                &fleet_title
+            }
             _ => "Details",
         };
         let header = Bounds::new(page.x, page.y, page.w, TOP - page.y - 4);
@@ -1081,7 +1100,15 @@ impl Renderer {
                         } else {
                             0
                         };
-                    if line.detail.is_empty() {
+                    if let Some(row) = &line.fleet {
+                        row.paint(
+                            self,
+                            Bounds::new(x, y, left_width, height),
+                            p,
+                            line,
+                            rows.radius,
+                        );
+                    } else if line.detail.is_empty() {
                         self.label(x, y, left_width, height, 1, accent, &line.title, false);
                     } else if w >= 500
                         && rows.columns
@@ -1208,13 +1235,18 @@ impl Renderer {
             let count = Panel::NAVIGATION.len() as i32;
             let left = i as i32 * w / count;
             let right = (i as i32 + 1) * w / count;
-            let b = Bounds::new(left + 8, h - 39, right - left - 16, 31);
+            let inset = if w < 480 { 2 } else { 6 };
+            let b = Bounds::new(left + inset, h - 39, right - left - inset * 2, 31);
             let active = panel == page;
             if active {
                 self.block(b.x, b.y, b.w, b.h, p.tint, self.skin.keys.radius);
                 self.block(b.x + b.w / 3, b.y + b.h - 2, b.w / 3, 2, p.accent, 0);
             }
-            self.text(b, if active { 0 } else { 1 }, p.fg, title, DT_CENTER);
+            let mut font = if active { 0 } else { 1 };
+            if w < 480 && self.text_width(font, title) > self.px(b.w) {
+                font = 4;
+            }
+            self.text(b, font, p.fg, title, DT_CENTER);
         }
     }
 

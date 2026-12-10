@@ -207,7 +207,7 @@ async fn slow_client_is_closed_at_absolute_two_second_deadline() {
     tokio::time::sleep(Duration::from_millis(900)).await;
     client.write_all(b"/v1").await.unwrap();
     let mut byte = [0];
-    let closed = timeout(Duration::from_millis(1500), client.read(&mut byte))
+    let closed = tokio::time::timeout(Duration::from_millis(1500), client.read(&mut byte))
         .await
         .unwrap();
     match closed {

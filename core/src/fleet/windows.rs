@@ -73,6 +73,54 @@ pub(super) fn listen(bind: SocketAddr) -> io::Result<TcpListener> {
     socket.listen(128)
 }
 
+pub(super) async fn connect(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::ConvertInterfaceLuidToIndex,
+        Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF},
+    };
+    #[cfg(any(test, all(debug_assertions, feature = "fleet-qa")))]
+    if address.ip().is_loopback() {
+        return tokio::net::TcpStream::connect(address).await;
+    }
+    let mut luid = Default::default();
+    let mut index = 0;
+    let status = unsafe { ConvertInterfaceAliasToLuid(wide("Tailscale").as_ptr(), &mut luid) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let status = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    if index == 0 {
+        return Err(io::Error::other("missing Tailscale interface"));
+    }
+    // Winsock requires network byte order for the IPv4 index and host order for IPv6.
+    let (socket, level, option, index) = if address.is_ipv4() {
+        (
+            TcpSocket::new_v4()?,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            index.to_be(),
+        )
+    } else {
+        (TcpSocket::new_v6()?, IPPROTO_IPV6, IPV6_UNICAST_IF, index)
+    };
+    if unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            level,
+            option,
+            std::ptr::addr_of!(index).cast(),
+            size_of::<u32>() as i32,
+        )
+    } != 0
+    {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    socket.connect(address).await
+}
+
 pub(super) fn assigned_to_tailscale(ip: IpAddr) -> io::Result<bool> {
     let mut row = MIB_UNICASTIPADDRESS_ROW::default();
     let status =

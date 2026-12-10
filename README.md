@@ -133,7 +133,9 @@ Optional offload requires a locally configured `offload` object with `name`, `ss
 
 ## Pulse Fleet (optional)
 
-LotusPulse can serve the read-only [Pulse Fleet v1](https://github.com/blurxy/omarchypulse/blob/main/docs/fleet-protocol.md) summary. Other Pulse apps on your tailnet use it to show this machine beside theirs. It is off by default.
+The Fleet tab shows this machine and the peers listed in `fleet.json`, in file order. While visible, it reads their [Pulse Fleet v1](https://github.com/blurxy/omarchypulse/blob/main/docs/fleet-protocol.md) summaries every 30 seconds. A peer that fails its identity check, times out or returns an invalid summary shows **Not reachable**.
+
+To read a peer, set its `name`, `node_id`, `address` (`<PEER_TAILSCALE_IP>:47735`) and `outbound_token` in the private file below. Use the matching inbound token from that peer. Reading peers does not require a local listener. To let peers read this machine, configure the optional server as follows.
 
 - It shares only coarse readings: temperatures, CPU busy, free RAM and VRAM, disk %, and slot counts. It never shares process names, paths, users or window titles.
 - It binds only to this machine's Tailscale address. It accepts requests only when they carry a per-peer bearer token and come from that peer's Tailscale identity, checked with WhoIs.

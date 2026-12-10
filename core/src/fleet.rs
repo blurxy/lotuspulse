@@ -1,4 +1,6 @@
+mod reader;
 mod windows;
+pub use reader::{FleetReader, FleetSnapshot, PeerStatus};
 
 use crate::{
     Result,
@@ -22,7 +24,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
     runtime::Builder,
     sync::{Semaphore, oneshot},
-    time::timeout,
 };
 
 const ROUTE: &str = "/v1/fleet/summary";
@@ -96,7 +97,9 @@ impl Config {
                         || !node.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                         || !nodes.insert(node)
                 })
-                || peer.address.is_some_and(|address| !valid_address(address))
+                || peer
+                    .address
+                    .is_some_and(|address| !valid_address(address) && !reader::qa_endpoint(address))
                 || peer.address.is_some() != peer.outbound_token.is_some()
                 || ((peer.address.is_some() || peer.inbound_token.is_some())
                     && peer.node_id.is_none())
@@ -149,27 +152,29 @@ fn tailnet_ip(ip: IpAddr) -> bool {
     }
 }
 
-#[derive(Clone, Serialize)]
-struct Summary {
-    cpu_temp_c: Option<f64>,
-    gpu_temp_c: Option<f64>,
-    load_1m: Option<f64>,
-    cpu_busy_pct: Option<f64>,
-    free_ram_gb: Option<f64>,
-    free_vram_gb: Option<f64>,
-    disk_pct: Option<f64>,
-    slot_count: usize,
-    slot_categories: Categories,
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Summary {
+    pub cpu_temp_c: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub load_1m: Option<f64>,
+    pub cpu_busy_pct: Option<f64>,
+    pub free_ram_gb: Option<f64>,
+    pub free_vram_gb: Option<f64>,
+    pub disk_pct: Option<f64>,
+    pub slot_count: usize,
+    pub slot_categories: Categories,
 }
 
-#[derive(Clone, Default, Serialize)]
-struct Categories {
-    gpu_model: usize,
-    heavy_build: usize,
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Categories {
+    pub gpu_model: usize,
+    pub heavy_build: usize,
 }
 
 impl Summary {
-    fn from_reading(reading: &Reading, kinds: impl IntoIterator<Item = Kind>) -> Self {
+    pub fn from_reading(reading: &Reading, kinds: impl IntoIterator<Item = Kind>) -> Self {
         let mut slot_categories = Categories::default();
         for kind in kinds {
             match kind {
