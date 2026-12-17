@@ -354,7 +354,7 @@ def verify(directory, idle_seconds, panel_png, open_seconds):
         a, b = [stack.enter_context(Mcp(exe, data)) for _ in range(2)]
         tools = sorted(tool["name"] for tool in a.request("tools/list")["tools"])
         assert tools == ["check_offload", "claim_slot", "lotus_status", "mac_status",
-                         "release_slot", "slot_status", "why_hot"], tools
+                         "release_slot", "renew_slot", "slot_status", "why_hot"], tools
         assert a.tool("lotus_status")["source"] == "direct"
         initial = a.tool("slot_status")
         assert initial["limits"] == {"cpu_pct": 85, "vram_pct": 90, "commit_pct": 90, "free_ram_gb": 4}

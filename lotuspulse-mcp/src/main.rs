@@ -30,6 +30,15 @@ struct ClaimArgs {
     vram_gb: Option<f64>,
     ram_gb: Option<f64>,
     cpu_pct: Option<f64>,
+    /// Optional ID of your choice, echoed in the reply and in the tray's refusal notice.
+    request_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RenewArgs {
+    hold_id: String,
+    /// New lifetime from now, in minutes (default 60, at most 240).
+    minutes: Option<u64>,
 }
 
 #[derive(JsonSchema)]
@@ -140,6 +149,7 @@ impl LotusPulse {
                     .map_or_else(|| "MCP client".into(), |peer| peer.client_info.name.clone())
             }),
             budget: slots::Budget::for_request(args.kind, args.vram_gb, args.ram_gb, args.cpu_pct),
+            request_id: args.request_id,
         };
         let value = blocking(move || {
             let config = Config::read(&data)?;
@@ -159,6 +169,19 @@ impl LotusPulse {
             slots::Store::new(&self.data)
                 .and_then(|store| Ok(json!({ "released": store.release(&args.hold_id)? }))),
         )
+    }
+
+    #[tool(
+        description = "Extend a live reservation by hold_id before it expires, without a new admission check, so a loaded model is not counted twice. Returns renewed: false when the hold has expired or is unknown; then claim again."
+    )]
+    async fn renew_slot(
+        &self,
+        Parameters(args): Parameters<RenewArgs>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        response(slots::Store::new(&self.data).and_then(|store| {
+            let hold = store.renew(&args.hold_id, args.minutes.unwrap_or(60))?;
+            Ok(json!({ "renewed": hold.is_some(), "hold": hold }))
+        }))
     }
 
     #[tool(description = "List current resource holds and configured headroom limits.")]

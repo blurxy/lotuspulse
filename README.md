@@ -117,12 +117,13 @@ args = []
 }
 ```
 
-A typical agent calls `lotus_status` first, then `claim_slot` before a heavy build or GPU model job. A busy result identifies shortages and active holders. An admitted agent releases its `hold_id` with `release_slot` when finished.
+A typical agent calls `lotus_status` first, then `claim_slot` before a heavy build or GPU model job. A busy result identifies shortages and active holders. An admitted agent releases its `hold_id` with `release_slot` when finished. An agent whose model stays loaded past its hold renews it with `renew_slot` before it expires: a fresh claim would count the loaded model twice and be refused.
 
 | Tool | Purpose |
 | --- | --- |
 | `lotus_status` / `mac_status` | Read sensors, sample age, models, reservations and keep-awake state. |
-| `claim_slot` | Request a weighted `heavy_build` or `gpu_model` reservation. |
+| `claim_slot` | Request a weighted `heavy_build` or `gpu_model` reservation. An optional `request_id` is echoed in the reply and in the tray's refusal notice. |
+| `renew_slot` | Extend a live hold by `hold_id` without a new admission check. |
 | `release_slot` / `slot_status` | Release a specific hold or inspect current holds and limits. |
 | `why_hot` | Replay the latest heat or memory event, or the one nearest a local time, ISO timestamp or Unix time. |
 | `check_offload` | Check a configured CPU host for an eligible, portable job. Offload defaults to disabled. |

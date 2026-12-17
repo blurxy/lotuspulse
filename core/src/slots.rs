@@ -123,6 +123,8 @@ pub struct Request {
     pub minutes: u64,
     pub pid: Option<u32>,
     pub budget: Budget,
+    /// Optional caller-chosen ID, echoed in the reply and in the refusal notice.
+    pub request_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -144,10 +146,14 @@ pub struct Hold {
 pub enum Claim {
     Held {
         hold: Hold,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     Busy {
         reasons: Vec<String>,
         holders: Vec<Hold>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
 }
 
@@ -262,6 +268,11 @@ impl Store {
         request.budget.validate()?;
         let reason = validate_text(&request.reason, 240)?;
         let agent = validate_text(&request.agent, 80)?;
+        let request_id = request
+            .request_id
+            .as_deref()
+            .map(|id| validate_text(id, 80))
+            .transpose()?;
         if request.minutes == 0 {
             return Err("minutes must be a positive integer".into());
         }
@@ -280,11 +291,17 @@ impl Store {
         let reasons = reasons(limits, reading, reserved);
         if !reasons.is_empty() {
             if let Some(data) = self.directory.parent() {
-                let _ = crate::notifications::Refusal::record(data, agent, &reasons[0]);
+                let _ = crate::notifications::Refusal::record(
+                    data,
+                    agent,
+                    request_id.clone(),
+                    &reasons,
+                );
             }
             return Ok(Claim::Busy {
                 reasons,
                 holders: holds,
+                request_id,
             });
         }
         // Use the OS-backed temporary filename generator for an opaque release token.
@@ -308,7 +325,29 @@ impl Store {
         };
         holds.push(hold.clone());
         self.save(&holds)?;
-        Ok(Claim::Held { hold })
+        Ok(Claim::Held { hold, request_id })
+    }
+
+    /// Extend a live hold to `minutes` from now (capped at 240) without re-checking admission:
+    /// the holder's own resident usage is already in the reading, so a fresh claim would count it twice.
+    /// Returns None when the hold is unknown or has already expired; the caller must claim again.
+    pub fn renew(&self, id: &str, minutes: u64) -> Result<Option<Hold>> {
+        self.renew_at(id, minutes, now())
+    }
+
+    fn renew_at(&self, id: &str, minutes: u64, time: u64) -> Result<Option<Hold>> {
+        if minutes == 0 {
+            return Err("minutes must be a positive integer".into());
+        }
+        let _lock = self.lock()?;
+        let mut holds = self.load(time)?;
+        let Some(hold) = holds.iter_mut().find(|hold| hold.hold_id == id) else {
+            return Ok(None);
+        };
+        hold.expires_at = time + minutes.min(240) * 60;
+        let renewed = hold.clone();
+        self.save(&holds)?;
+        Ok(Some(renewed))
     }
 
     pub fn release(&self, id: &str) -> Result<bool> {
@@ -436,6 +475,7 @@ mod tests {
                 ram_gb: 1.0,
                 cpu_pct: 20.0,
             },
+            request_id: None,
         }
     }
 
@@ -489,14 +529,16 @@ mod tests {
         let hold = results
             .iter()
             .find_map(|r| match r {
-                Claim::Held { hold } => Some(hold),
+                Claim::Held { hold, .. } => Some(hold),
                 _ => None,
             })
             .unwrap();
         let busy = results
             .iter()
             .find_map(|r| match r {
-                Claim::Busy { reasons, holders } => Some((reasons, holders)),
+                Claim::Busy {
+                    reasons, holders, ..
+                } => Some((reasons, holders)),
                 _ => None,
             })
             .unwrap();
@@ -519,7 +561,7 @@ mod tests {
         let mut request = request("a");
         request.pid = Some(std::process::id());
         request.minutes = 999;
-        let Claim::Held { hold } = store
+        let Claim::Held { hold, .. } = store
             .claim_at(Limits::default(), &reading(), request, 100)
             .unwrap()
         else {
@@ -531,5 +573,121 @@ mod tests {
         assert!(active_holds(vec![hold.clone()], 101, |_| Identity::Gone).is_empty());
         let other_start = hold.process_start.unwrap() + 1;
         assert!(active_holds(vec![hold], 101, |_| Identity::Live(other_start)).is_empty());
+    }
+
+    /// The holder's model is now resident, so the reading already contains its usage.
+    fn reading_with_own_model_loaded() -> Reading {
+        let mut loaded = reading();
+        loaded.gpu = Some(Gpu {
+            used_gb: Some(8.0),
+            total_gb: Some(10.0),
+            ..Gpu::default()
+        });
+        loaded
+    }
+
+    #[test]
+    fn renew_extends_a_live_hold_that_a_fresh_claim_would_count_twice() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path()).unwrap();
+        let mut first = request("copilot");
+        first.minutes = 10;
+        let Claim::Held { hold, .. } = store
+            .claim_at(Limits::default(), &reading(), first, 100)
+            .unwrap()
+        else {
+            panic!("expected admission");
+        };
+        // A fresh claim against the loaded reading counts the resident model twice and is refused.
+        let mut again = request("copilot");
+        again.minutes = 10;
+        assert!(matches!(
+            store
+                .claim_at(
+                    Limits::default(),
+                    &reading_with_own_model_loaded(),
+                    again,
+                    400
+                )
+                .unwrap(),
+            Claim::Busy { .. }
+        ));
+        // Renewal keeps the same hold and moves its deadline, with no admission check.
+        let renewed = store
+            .renew_at(&hold.hold_id, 30, 500)
+            .unwrap()
+            .expect("live hold renews");
+        assert_eq!(renewed.hold_id, hold.hold_id);
+        assert_eq!(renewed.expires_at, 500 + 30 * 60);
+        assert_eq!(store.load(501).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .renew_at(&hold.hold_id, 999, 600)
+                .unwrap()
+                .unwrap()
+                .expires_at,
+            600 + 240 * 60
+        );
+    }
+
+    #[test]
+    fn renew_refuses_expired_unknown_and_zero_minutes() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path()).unwrap();
+        let mut short = request("a");
+        short.minutes = 1;
+        let Claim::Held { hold, .. } = store
+            .claim_at(Limits::default(), &reading(), short, 100)
+            .unwrap()
+        else {
+            panic!("expected admission");
+        };
+        assert!(store.renew_at(&hold.hold_id, 0, 120).is_err());
+        assert!(store.renew_at("hold:unknown", 10, 120).unwrap().is_none());
+        assert!(store.renew_at(&hold.hold_id, 10, 160).unwrap().is_none());
+        assert!(store.load(160).unwrap().is_empty());
+    }
+
+    #[test]
+    fn request_id_is_echoed_and_recorded_on_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let slots = root.path().join("slots");
+        let store = Store::new(&slots).unwrap();
+        let mut first = request("a");
+        first.request_id = Some("req-1".into());
+        match store
+            .claim_at(Limits::default(), &reading(), first, 100)
+            .unwrap()
+        {
+            Claim::Held { request_id, .. } => assert_eq!(request_id.as_deref(), Some("req-1")),
+            other => panic!("expected admission, got {other:?}"),
+        }
+        let mut second = request("b");
+        second.request_id = Some("req-2".into());
+        match store
+            .claim_at(Limits::default(), &reading(), second, 101)
+            .unwrap()
+        {
+            Claim::Busy {
+                request_id,
+                reasons,
+                ..
+            } => {
+                assert_eq!(request_id.as_deref(), Some("req-2"));
+                let notice = crate::notifications::Refusal::read(store.directory.parent().unwrap())
+                    .unwrap()
+                    .expect("refusal recorded");
+                assert_eq!(notice.request_id.as_deref(), Some("req-2"));
+                assert_eq!(notice.reasons, reasons);
+            }
+            other => panic!("expected busy, got {other:?}"),
+        }
+        let mut bad = request("c");
+        bad.request_id = Some("two\nlines".into());
+        assert!(
+            store
+                .claim_at(Limits::default(), &reading(), bad, 102)
+                .is_err()
+        );
     }
 }
