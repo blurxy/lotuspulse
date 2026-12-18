@@ -494,7 +494,9 @@ mod tests {
                                     let start =
                                         offset + y * (width * 4) as usize + i * (size * 4) as usize;
                                     data[start..start + (size * 4) as usize]
-                                        .chunks_exact(4)
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
                                         .any(|px| px[0..3] != [bg; 3])
                                 }),
                                 "{} {dark} {size} {i}",

@@ -146,51 +146,6 @@ impl Descriptor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::Command;
-
-    #[test]
-    fn validates_descriptors_with_a_protected_dacl_and_explicit_owner() {
-        let actual = Descriptor::from_sddl(DIRECTORY_SECURITY).unwrap();
-        let expected = Descriptor::from_sddl(DIRECTORY_SECURITY).unwrap();
-        assert!(actual.matches(&expected));
-    }
-
-    #[test]
-    fn rejects_a_directory_with_inherited_permissions() {
-        let dir = tempfile::tempdir().unwrap();
-        let error = open_checked(dir.path(), 0).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(error.to_string().contains("protected ACL"));
-    }
-
-    #[test]
-    fn rejects_a_junction_without_touching_its_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        let junction = dir.path().join("junction");
-        fs::create_dir(&target).unwrap();
-        let output = Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/j"])
-            .arg(&junction)
-            .arg(&target)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let result = open_checked(&junction, 0);
-        fs::remove_dir(junction).unwrap();
-        let error = result.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("regular CPU temperature directory")
-        );
-        assert!(target.is_dir());
-    }
-}
-
 impl Drop for Descriptor {
     fn drop(&mut self) {
         unsafe { LocalFree(self.0) };
@@ -286,5 +241,50 @@ impl SampleDirectory {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn validates_descriptors_with_a_protected_dacl_and_explicit_owner() {
+        let actual = Descriptor::from_sddl(DIRECTORY_SECURITY).unwrap();
+        let expected = Descriptor::from_sddl(DIRECTORY_SECURITY).unwrap();
+        assert!(actual.matches(&expected));
+    }
+
+    #[test]
+    fn rejects_a_directory_with_inherited_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = open_checked(dir.path(), 0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("protected ACL"));
+    }
+
+    #[test]
+    fn rejects_a_junction_without_touching_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let junction = dir.path().join("junction");
+        fs::create_dir(&target).unwrap();
+        let output = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/j"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result = open_checked(&junction, 0);
+        fs::remove_dir(junction).unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("regular CPU temperature directory")
+        );
+        assert!(target.is_dir());
     }
 }

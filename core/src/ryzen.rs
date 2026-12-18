@@ -340,8 +340,10 @@ mod tests {
     #[cfg(ryzen_monitoring)]
     #[test]
     fn native_access_violation_returns_to_rust() {
-        let mut sdk = RyzenTemperature::default();
-        sdk.reader = NonNull::new(unsafe { lotus_ryzen_create() });
+        let mut sdk = RyzenTemperature {
+            reader: NonNull::new(unsafe { lotus_ryzen_create() }),
+            ..Default::default()
+        };
         // Init has no live platform during this test and faults in the guarded call.
         let mut metrics = Metrics::default();
         let error = sdk

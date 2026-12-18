@@ -189,6 +189,57 @@ fn apply_config_changes(document: &mut Value, before: &Value, after: &Value) {
     }
 }
 
+pub fn data_directory() -> Result<PathBuf> {
+    data_directory_from(env::args_os().skip(1))
+}
+
+pub fn data_directory_from(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<PathBuf> {
+    let directory = match args.next() {
+        None => PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
+            .join("LotusPulse"),
+        Some(arg) if arg == "--data-directory" => PathBuf::from(
+            args.next()
+                .filter(|arg| !arg.is_empty())
+                .ok_or("expected a data directory")?,
+        ),
+        _ => return Err("usage: [--data-directory PATH]".into()),
+    };
+    if args.next().is_some() {
+        return Err("usage: [--data-directory PATH]".into());
+    }
+    fs::create_dir_all(&directory)?;
+    Ok(directory.canonicalize()?)
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let parent = path.parent().ok_or("missing parent directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        use std::io::{BufWriter, Write};
+        let mut writer = BufWriter::new(temp.as_file_mut());
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
+    temp.persist(path)?;
+    Ok(())
+}
+
+pub(crate) fn now() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
 #[cfg(test)]
 mod config_tests {
     use super::*;
@@ -311,55 +362,4 @@ mod config_tests {
         fs::write(&path, r#"{"limits":{"commit_pct":101},"future":true}"#).unwrap();
         assert!(Config::read(data.path()).is_err());
     }
-}
-
-pub fn data_directory() -> Result<PathBuf> {
-    data_directory_from(env::args_os().skip(1))
-}
-
-pub fn data_directory_from(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<PathBuf> {
-    let directory = match args.next() {
-        None => PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
-            .join("LotusPulse"),
-        Some(arg) if arg == "--data-directory" => PathBuf::from(
-            args.next()
-                .filter(|arg| !arg.is_empty())
-                .ok_or("expected a data directory")?,
-        ),
-        _ => return Err("usage: [--data-directory PATH]".into()),
-    };
-    if args.next().is_some() {
-        return Err("usage: [--data-directory PATH]".into());
-    }
-    fs::create_dir_all(&directory)?;
-    Ok(directory.canonicalize()?)
-}
-
-pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let parent = path.parent().ok_or("missing parent directory")?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    {
-        use std::io::{BufWriter, Write};
-        let mut writer = BufWriter::new(temp.as_file_mut());
-        serde_json::to_writer(&mut writer, value)?;
-        writer.flush()?;
-    }
-    temp.persist(path)?;
-    Ok(())
-}
-
-pub(crate) fn now() -> u64 {
-    chrono::Utc::now().timestamp().max(0) as u64
-}
-
-pub fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
 }

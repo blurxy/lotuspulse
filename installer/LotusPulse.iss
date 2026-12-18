@@ -59,6 +59,9 @@ Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: dword; ValueName: "EstimatedSi
 Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: dword; ValueName: "NoModify"; ValueData: "1"
 Root: HKCU; Subkey: "{#UninstallKey}"; ValueType: dword; ValueName: "NoRepair"; ValueData: "1"
 
+[UninstallDelete]
+Type: files; Name: "{app}\lotuspulse-mcp.prev-*.exe"
+
 [Run]
 Filename: "{app}\lotuspulse.exe"; Parameters: "--show"; Description: "Open LotusPulse"; WorkingDir: "{app}"; Flags: postinstall skipifsilent nowait runasoriginaluser
 Filename: "{app}\lotuspulse.exe"; WorkingDir: "{app}"; Flags: postinstall skipifnotsilent nowait runasoriginaluser
@@ -89,6 +92,36 @@ begin
   Result := Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
+{ Agent sessions keep lotuspulse-mcp.exe open. Windows lets a running exe be renamed, so move it
+  aside and let those sessions keep running; copies no longer in use are deleted here or on uninstall. }
+procedure DeleteUnusedMcpCopies(const Dir: String);
+var
+  Found: TFindRec;
+begin
+  if FindFirst(Dir + 'lotuspulse-mcp.prev-*.exe', Found) then
+    try
+      repeat
+        if not DeleteFile(Dir + Found.Name) then
+          Log('Kept ' + Found.Name + ': still in use.');
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+end;
+
+function MoveMcpAside: Boolean;
+var
+  Dir, Mcp: String;
+begin
+  Result := True;
+  Dir := ExpandConstant('{app}\');
+  Mcp := Dir + 'lotuspulse-mcp.exe';
+  if FileExists(Mcp) then
+    Result := RenameFile(Mcp, Dir + 'lotuspulse-mcp.prev-' +
+      GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.exe');
+  DeleteUnusedMcpCopies(Dir);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Control: String;
@@ -98,7 +131,9 @@ begin
   if not FileExists(Control) then
     ExtractTemporaryFile('LotusPulseSetupControl.exe');
   if not StopTray(Control) then
-    Result := 'LotusPulse could not exit cleanly. Close its tray icon and retry setup.';
+    Result := 'LotusPulse could not exit cleanly. Close its tray icon and retry setup.'
+  else if not MoveMcpAside then
+    Result := 'lotuspulse-mcp.exe could not be replaced. Close the agent sessions that use it and retry setup.';
 end;
 
 function RunElevatedCpuScript(const ScriptName: String): Boolean;

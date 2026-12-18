@@ -122,7 +122,9 @@ fn run() -> Result<()> {
     let mut sdk = RyzenTemperature::default();
     let result = (|| {
         let mut read_and_schedule = || -> Result<()> {
-            data.publish(&Sample::new(sdk.sample()))?;
+            // A reader holding the sample file can make one replace fail; skip that tick, as
+            // Task Scheduler does not restart a helper that exits with an error.
+            let _ = data.publish(&Sample::new(sdk.sample()));
             if unsafe { SetTimer(hwnd, TIMER, INTERVAL_MS, None) } == 0 {
                 return Err(io::Error::last_os_error().into());
             }
@@ -178,9 +180,10 @@ impl ProbeLog {
             shared: None,
             fallback_error: None,
         };
+        let fallback = log.fallback_path.clone();
         log.line(format_args!(
             "LotusPulse CPU temperature probe. Fallback log: {}",
-            log.fallback_path.display().to_string()
+            fallback.display()
         ));
         Ok(log)
     }

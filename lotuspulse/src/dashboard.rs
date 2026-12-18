@@ -377,6 +377,7 @@ impl Renderer {
             );
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn label(
         &mut self,
         x: i32,
@@ -429,6 +430,7 @@ impl Renderer {
         size.cx
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn formatted(
         &mut self,
         x: i32,
